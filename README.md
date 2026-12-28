@@ -1,5 +1,7 @@
 # 小米平板 6 Max 14（yudi）OrangeFox Recovery 设备树
 
+**macOS 独立启动开发分支**　[补丁、驱动来源、实机配套和复现步骤](macos/README.md)放在 `macos/`。普通橙狐保持原有构建方式。macOS 原生 Wi-Fi 能扫描，连接尚未通过。
+
 小米平板 6 Max 14（代号 yudi）的 OrangeFox Recovery 设备树，基于 OrangeFox 的 fox_16.0 分支（Android 16）。
 
 这棵树从零写成。分区布局和初始配置取自小米官方完整包，厂商服务和库取自 ROM，每个文件的来源和校验值见 [proprietary-files.txt](proprietary-files.txt)。

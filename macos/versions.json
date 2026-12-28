@@ -1,0 +1,29 @@
+{
+  "artifact_sha256": {
+    "archive": "2f5071e7c859b9c6b03af8bc187fffe02c2464bb9a256c2b6e494152ed52ea3f",
+    "boot": "691f9d1764982f967a3b10fdd22fb6bee003abcd0029d0c3cdd7d996227b74a2",
+    "kc": "f66dd4f5953d8d8bacc438e83b7e60c04e1f05a6e482c09d4d09d31477410f5d",
+    "launcher": "4aa986db86fa422711417ebc6773cf9d731171efdeca30f05012843c96211be7",
+    "recovery": "47e839093de659b9e2403761fc5ac9b20f38c9493be103ea71863107d83fa98b"
+  },
+  "base_recovery_tree": "92a1004d10b4dcff0c77736d32e9ea2eea980d0a",
+  "base_vold_tree": "1950fc99cb9709151a1bdd42330eae452d9f8fea",
+  "device": "ea948e195f842f20c39ee0cc8a1327058ae668b7",
+  "fki": "2fdb9dd02aa4ade4bdd9fb9103ab61c237888c43",
+  "gui_sources_sha256": {
+    "gui/action.cpp": "dc0cb80018fa5fd09d461d1b672b234c819fa42728b01cd7f257c13634862ff0",
+    "gui/gui.cpp": "d4abc7e0de8420ab8e68bf02c96400537927ba4bd02d89b1b38d801211438766",
+    "gui/objects.hpp": "f0f633b9773cb183e287138613d4cb0585e9cc99740253c579368e7a634a6d85",
+    "gui/pages.cpp": "cc9875a3f2afe4dbdf8fe5fcaa6f69664bbd0f595bd15c0f32f9f0155f11e94f",
+    "gui/pick.hpp": "abdd83a6f1925e40643c53b984a044e828b28b200e4a69dd46f5618972b797d3",
+    "gui/text.cpp": "8f7b5a2f3bf2c55873edd49f713f6c0d487efd9bb9dd2511e8e64ae9fa154ccb",
+    "gui/theme/portrait_hdpi/pages/reboot.xml": "5ef6f96594926dfecb3c762bbf26aacbb2920eb5898b8ebcfabb35ce28f3f4d6",
+    "gui/yudi-approve.hpp": "ee16723704a43393a820adf04e770a8dac2879e1390a8cc60162e80f5a816866",
+    "gui/yudi-once.hpp": "015ff56e8f38cad12b10d32ffe80ce8a39b579e233ffe55356786d02ad4874fc",
+    "partitions.hpp": "7ac07a1292c7ac1479fef2e0eee13118da172c1f4b204308e26960e00bce3752"
+  },
+  "integration": "c41dace20482c38afbd84af006dd19f6cf226a50",
+  "recovery": "0f7831d3240f4c3925a0b5fd7d2c907ddf8704c2",
+  "standalone_recovery_tree": "ff5fcfde20c47620cc6cc7b6e1fa4a9493d2a95a",
+  "vold": "953de9608eb78380b3c4e39e801c2bc0af7dbddc"
+}

@@ -1,0 +1,3 @@
+[submodule "macos/integration"]
+	path = macos/integration
+	url = https://github.com/OneFeiFan/yudi-macos-xnu.git

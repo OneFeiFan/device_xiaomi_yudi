@@ -1,0 +1,3019 @@
+diff --git a/gui/action.cpp b/gui/action.cpp
+index 35303aa602162ed0c8936f781950771a55c1e113..af15867c5405dff7937fdbeac23606d06d51af71 100644
+--- a/gui/action.cpp
++++ b/gui/action.cpp
+@@ -37,6 +37,7 @@
+ #include <dirent.h>
+ #include <private/android_filesystem_config.h>
+ #include <android-base/properties.h>
++#include "yudi-once.hpp"
+ 
+ #include <string>
+ #include <sstream>
+@@ -211,6 +212,9 @@ GUIAction::GUIAction(xml_node <> *node):GUIObject(node)
+ #define ADD_ACTION_EX(name, func) mf[name] = &GUIAction::func
+       // These actions will be run in the caller's thread
+       ADD_ACTION(reboot);
++      ADD_ACTION(yudiHost);
++      ADD_ACTION(yudiStatus);
++      ADD_ACTION(yudiRestore);
+       ADD_ACTION(home);
+       ADD_ACTION(key);
+       ADD_ACTION(page);
+@@ -704,6 +708,23 @@ void GUIAction::operation_end(const int operation_status)
+ 
+ int GUIAction::reboot(std::string arg)
+ {
++  if (arg == "yudi-probe" || arg == "yudi-desktop") {
++    if (simulate || geteuid() != 0 || DataManager::GetIntValue(TW_ACTION_BUSY) ||
++        DataManager::GetIntValue("tw_reboot_system") != 1 ||
++        DataManager::GetStrValue("tw_back") == "fastboot" ||
++        android::base::GetProperty("ro.product.device", "") != "yudi" ||
++        !PartitionManager.Is_Mounted_By_Path("/data") ||
++        !yudi::stage("/data/adb/yudi-macos", "/data/adb/modules/yudi.macos.launcher",
++                     arg.substr(5), android::base::GetProperty("ro.boot.slot_suffix", ""), time(nullptr))) {
++      gui_changePage("main");
++      gui_err("yudi_unavailable=Check data unlock, boot module and active kit.");
++      return 1;
++    }
++    arg = "system";
++    DataManager::SetValue("tw_reboot_param", arg);
++    DataManager::SetValue("need_reboot", 1);
++    DataManager::SetValue("tw_reboot_arg", arg);
++  }
+   sync();
+   DataManager::SetValue("tw_gui_done", 1);
+   DataManager::SetValue("tw_reboot_arg", arg);
+@@ -1392,6 +1413,10 @@ int GUIAction::getpartitiondetails(std::string arg)
+ 
+ int GUIAction::screenshotImpl(std::string arg __unused)
+ {
++    if (PageManager::GetCurrentPage()=="yudi_onboard_review") { return 1; }
++    if (PageManager::GetCurrentPage()=="yudi_combined_review") { return 1; }
++    if (PageManager::GetCurrentPage()=="yudi_switch_review" || PageManager::GetCurrentPage()=="yudi_wifi_review") return 1;
++    if (PageManager::GetCurrentPage()=="yudi_pick_review" || PageManager::GetCurrentPage()=="yudi_pick_select") return 1;
+ 	time_t tm;
+ 	char path[256];
+ 	int path_len;
+diff --git a/gui/fileselector.cpp b/gui/fileselector.cpp
+index 152d750ffaee2b218f5dbc338579937c349a8586..2c7f7006f1f2cb2df96e566031549a18d9aa1e31 100644
+--- a/gui/fileselector.cpp
++++ b/gui/fileselector.cpp
+@@ -1,3 +1,4 @@
++#include "pick.hpp"
+ /*
+ 	Copyright 2012 bigbiff/Dees_Troy TeamWin
+ 	This file is part of TWRP/TeamWin Recovery Project.
+@@ -309,7 +310,15 @@ int GUIFileSelector::GetFileList(const std::string folder)
+ 	mFolderList.clear();
+ 	mFileList.clear();
+ 
+-	d = opendir(folder.c_str());
++    const bool picking=mVariable=="tw_yudi_single_file";
++    if (picking) {
++        int fd=yudi_pick::download(folder);
++        if (fd<0) return -1;
++        d=fdopendir(fd);
++        if (!d) { close(fd);return -1; }
++    } else {
++        d=opendir(folder.c_str());
++    }
+ 	if (d == NULL) {
+ 		LOGINFO("Unable to open '%s'\n", folder.c_str());
+ 		if (folder != "/" && (mShowNavFolders != 0 || mShowFiles != 0)) {
+@@ -347,7 +356,8 @@ int GUIFileSelector::GetFileList(const std::string folder)
+ 	while ((de = readdir(d)) != NULL) {
+ 		FileData data;
+ 
+-		data.fileName = de->d_name;
++        data.fileName = de->d_name;
++        if (picking && !yudi_pick::listable(dirfd(d),data.fileName,st)) continue;
+ 		if (data.fileName == ".")
+ 			continue;
+ 		if (data.fileName == ".." && folder == "/")
+@@ -375,10 +385,10 @@ int GUIFileSelector::GetFileList(const std::string folder)
+ 		if (data.fileName != "..")
+ 			hasFiles = true;
+ 		
+-		data.fileType = de->d_type;
++        data.fileType = picking ? DT_REG : de->d_type;
+ 
+ 		std::string path = folder + "/" + data.fileName;
+-		stat(path.c_str(), &st);
++        if (!picking) stat(path.c_str(), &st);
+ 		data.protection = st.st_mode;
+ 		data.userId = st.st_uid;
+ 		data.groupId = st.st_gid;
+@@ -632,6 +642,11 @@ void GUIFileSelector::NotifySelect(size_t item_selected)
+ 				cwd += "/";
+ 			
+ 			std::string path = cwd + str;
++            if (mVariable=="tw_yudi_single_file") {
++                extern void yudi_choose_file(const std::string &);
++                yudi_choose_file(path);
++                return;
++            }
+ 		
+ 			if (mFileList.at(item_selected - folderSize).fileType == DT_LNK) {
+ 				// [f/d] We selected a symlink; Trying to get original file name
+diff --git a/gui/gui.cpp b/gui/gui.cpp
+index a3eb4fd47c8e8d39ab1378132f4eadebcabed73c..1378efc362e59afe7cc8a93135d0783737a70655 100644
+--- a/gui/gui.cpp
++++ b/gui/gui.cpp
+@@ -60,6 +60,11 @@ extern "C"
+ #include "../fox_fifo/fox_screen_stream.hpp"
+ #include "blanktimer.hpp"
+ #include "tw_atomic.hpp"
++#include "yudi-once.hpp"
++#include "yudi-approve.hpp"
++#include <mutex>
++#include <pthread.h>
++#include <android-base/properties.h>
+ 
+ // Enable to print render time of each frame to the log file
+ //#define PRINT_RENDER_TIME 1
+@@ -96,9 +101,13 @@ static inline long long nowMs() { struct timeval t; gettimeofday(&t, NULL); retu
+ 
+ extern "C" void gr_write_frame_to_file(int fd);
+ 
++static bool yudi_wifi_page();
++static void yudi_wifi_flipped();
++static void yudi_wifi_refresh();
++void yudi_wifi_cancel();
+ static void flip(void)
+ {
+-	if (gRecorder != -1)
++	if (gRecorder != -1 && !yudi_wifi_page())
+ 	{
+ 		timespec time;
+ 		clock_gettime(CLOCK_MONOTONIC, &time);
+@@ -106,6 +115,7 @@ static void flip(void)
+ 		gr_write_frame_to_file(gRecorder);
+ 	}
+ 	gr_flip();
++	yudi_wifi_flipped();
+ }
+ 
+ void rapidxml::parse_error_handler(const char *what, void *where)
+@@ -743,6 +753,7 @@ static void loopTimer(int input_timeout_ms)
+ 	} while (1);
+ }
+ 
++static bool yudi_requested = false;
+ static int runPages(const char *page_name, const int stop_on_page_done)
+ {
+ 	DataManager::SetValue("tw_page_done", 0);
+@@ -772,6 +783,9 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 	for (;;)
+ 	{
+ 		loopTimer(input_timeout_ms);
++		// Do not accept a new FIFO command after the final swipe.
++		if (yudi_requested)
++			break;
+ 		FD_ZERO(&fdset);
+ 		timeout.tv_sec = 0;
+ 		timeout.tv_usec = 1;
+@@ -803,15 +817,22 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 				PartitionManager.read_uevent();
+ #ifndef TW_OEM_BUILD
+ 			if (ors_read_fd > 0 && !command_active && FD_ISSET(ors_read_fd, &fdset))
++			{
++				yudi_wifi_cancel();
+ 				ors_command_read();
++			}
+ 			if (Fox_Channel::InputFd() > 0 && !command_active && FD_ISSET(Fox_Channel::InputFd(), &fdset))
++			{
++				yudi_wifi_cancel();
+ 				Fox_Channel::HandleInput();
++			}
+ 			if (Fox_Channel::CancelFd() > 0 && FD_ISSET(Fox_Channel::CancelFd(), &fdset)) {
+ 				if (Fox_Channel::HandleCancel(orsout != NULL))
+ 					PartitionManager.Cancel_Backup();
+ 			}
+ #endif
+ 		}
++		yudi_wifi_refresh();
+ 		if (Fox_Remote_State::ShouldForceRender())
+ 			gForceRender.set_value(1);
+ 
+@@ -834,7 +855,7 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 			// Capture the just-rendered complete frame before flip() repoints
+ 			// gr_mem_surface to the back buffer (GUI thread, no race).
+ 			if (ret > 1) {
+-				if (!Fox_Channel::CapturePendingFrameIfNeeded() &&
++				if (!yudi_wifi_page() && !Fox_Channel::CapturePendingFrameIfNeeded() &&
+ 				    !Fox_Screen_Stream::CaptureRenderedFrameIfDue())
+ 					Fox_Screen_Service::CaptureRenderedFrameIfWanted();
+ 			}
+@@ -865,7 +886,7 @@ static int runPages(const char *page_name, const int stop_on_page_done)
+ 		{
+ 			gForceRender.set_value(0);
+ 			PageManager::Render();
+-			if (!Fox_Channel::CapturePendingFrameIfNeeded() &&
++			if (!yudi_wifi_page() && !Fox_Channel::CapturePendingFrameIfNeeded() &&
+ 			    !Fox_Screen_Stream::CaptureRenderedFrameIfDue())
+ 				Fox_Screen_Service::CaptureRenderedFrameIfWanted();
+ 			flip();
+@@ -1155,7 +1176,633 @@ extern "C" int gui_start(void)
+ 	return gui_startPage("main", 1, 0);
+ }
+ 
+-extern "C" int gui_startPage(const char *page_name, const int allow_commands, int stop_on_page_done)
++// The GUI thread owns minui. A slider may request a handoff but may never
++// create a reboot argument or leave the top-level GUI on its own.
++extern bool yudi_display_handoff(bool);
++extern bool yudi_touch_ready();
++static bool yudi_main = false;
++static yudi::Restore yudi_restore;
++
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Only the scan runs outside the GUI thread. No strings cross DataManager,
++// the XML parser, the log, the action arguments, or the refresh state.
++namespace yudi_wifi_menu {
++enum class Phase { idle, scanning, cancelled, empty, ready, confirmed };
++static Phase phase=Phase::idle;
++static std::mutex guard;
++using Lock=std::lock_guard<std::mutex>;
++static int64_t expires;
++static unsigned painted;
++static bool shown,dirty;
++static bool local() {
++    return gRecorder==-1 && !blankTimer.isScreenOff() &&
++        !Fox_Remote_State::ScreenStreamActive() &&
++        !Fox_Remote_State::CommandActive(orsout!=nullptr) &&
++        DataManager::GetIntValue(TW_IS_DECRYPTED)==1;
++}
++static void reset_frame() {
++    painted=0;
++    shown=false;
++    dirty=true;
++}
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Single transaction in the existing GUI owner. No duplicate name, code,
++// controller or serialised session state. Only the worker updates scan phase.
++struct Selection {
++    bool linked=false;
++    bool sending=false;
++    int64_t ticket=0;
++    struct stat expected{};
++};
++static Selection motion;
++static bool require_both=false;
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Called under yudi_wifi_menu::guard. Names stay in this GUI instance.
++struct Ordered {
++    bool active=false,unmatched=false;
++    std::string first,address;
++};
++static Ordered ordered;
++// If a committed handoff is subsequently cancelled, do not silently launch
++// an ordinary session. Reset only after YudiRecoveryHost returns to the GUI.
++static bool require_switch=false;
++static bool in_switch() {
++    return PageManager::GetCurrentPage()=="yudi_switch_review";
++}
++static bool desktop_ready() {
++    return yudi::run_command("/system/bin/yudi-recovery.sh","switch-check",nullptr);
++}
++static bool switch_command(bool check,int *code) {
++    if (!require_switch) return yudi::recovery_command(check,code);
++    return check ? yudi::recovery_command(true,code) :
++        yudi::run_command("/system/bin/yudi-recovery.sh","switch-run",nullptr,code);
++}
++
++
++// Check the open file and the directory entry independently. Renaming a
++// directory or substituting another inode must not resume the old selection.
++static bool unchanged() {
++    const auto &p=yudi_pick::current();
++    if (!motion.linked || !p.code[0] || p.sending!=motion.sending) return false;
++    if (!p.committed && (!p.visible() || p.until!=motion.ticket)) return false;
++    if (!p.sending) return p.selected<0;
++    struct stat entry{},opened{};
++    int dir=yudi_pick::download(yudi_pick::root);
++    const bool listed=dir>=0 && yudi_pick::listable(dir,p.name,entry);
++    yudi_pick::drop(dir);
++    const auto &s=motion.expected;
++    return listed && !fstat(p.selected,&opened) && yudi_pick::regular(opened) &&
++           opened.st_dev==s.st_dev && opened.st_ino==s.st_ino &&
++           entry.st_dev==s.st_dev && entry.st_ino==s.st_ino &&
++           opened.st_size==s.st_size && opened.st_ctim.tv_sec==s.st_ctim.tv_sec &&
++           opened.st_ctim.tv_nsec==s.st_ctim.tv_nsec;
++}
++static bool attach() {
++    Lock lock(guard);
++    const auto &p=yudi_pick::current();
++    if (motion.linked || require_both || !p.visible() ||
++        (phase!=Phase::scanning && phase!=Phase::ready)) return false;
++    motion.linked=true;
++    motion.sending=p.sending;
++    motion.ticket=p.until;
++    motion.expected=p.chosen;
++    return unchanged();
++}
++static bool selected() {
++    Lock lock(guard);
++    return motion.linked && unchanged();
++}
++static bool join() {
++    Lock lock(guard);
++    if (phase!=Phase::confirmed || !motion.linked || !unchanged() ||
++        !yudi_pick::current().confirm()) return false;
++    require_both=true;
++    return true;
++}
++static bool preflight() {
++    Lock lock(guard);
++    if (require_switch && (!ordered.active || phase!=Phase::confirmed ||
++                           require_both || motion.linked)) return false;
++    if (!require_both) return !motion.linked;
++    return phase==Phase::confirmed && yudi_pick::current().committed && unchanged();
++}
++static bool invalid() {
++    return motion.linked && phase!=Phase::confirmed &&
++           (!yudi_pick::current().visible() || phase==Phase::empty);
++}
++static void discard() {
++    ordered={};
++    if (motion.linked) {
++        yudi_pick::current().clear();
++        motion={};
++    }
++    if (phase==Phase::idle || phase==Phase::cancelled) return;
++    if (phase==Phase::scanning) {
++        phase=Phase::cancelled;
++    } else {
++        yudi_approve::current().clear();
++        phase=Phase::idle;
++    }
++    reset_frame();
++}
++static void *scan(void *) {
++    auto &item=yudi_approve::current();
++    bool dual;
++    {
++        Lock lock(guard);
++        if (phase==Phase::cancelled) { phase=Phase::idle; reset_frame(); return nullptr; }
++        dual=ordered.active;
++    }
++    const auto before=dual ? yudi_approve::selected() : std::string();
++    const bool matched=!dual || (!before.empty() && desktop_ready());
++    const bool ok=matched && item.scan() &&
++                  (!dual || (before==yudi_approve::selected() && item.hasPair()));
++    const auto now=yudi_pick::tick();
++    Lock lock(guard);
++    ordered.unmatched=!matched;
++    if (phase==Phase::cancelled || !ok || now<0 ||
++        item.label().empty() || item.detail().empty()) {
++        item.clear();
++        phase=phase==Phase::cancelled?Phase::idle:Phase::empty;
++    } else {
++        expires=now+60000;
++        phase=Phase::ready;
++    }
++    reset_frame();
++    return nullptr;
++}
++static bool begin(bool two=false) {
++    Lock lock(guard);
++    if (phase!=Phase::idle) return false;
++    ordered={};
++    ordered.active=two;
++    phase=Phase::scanning;
++    reset_frame();
++    pthread_t task;
++    if (pthread_create(&task,nullptr,scan,nullptr)!=0) {
++        phase=Phase::idle;
++        return false;
++    }
++    pthread_detach(task);
++    return true;
++}
++static bool expired() {
++    const auto now=yudi_pick::tick();
++    return phase==Phase::ready && (now<0 || now>=expires);
++}
++// Called only in YudiRecoveryHost::command. Normal startup cannot race a
++// cancelled scan still returning the physical radio to the session owner.
++static bool handoff(bool check) {
++    Lock lock(guard);
++    if (phase==Phase::idle) return !require_switch;
++    if (phase!=Phase::confirmed) return false;
++    auto &item=yudi_approve::current();
++    if (ordered.active!=require_switch) return false;
++    return item.committed && (check || item.arm());
++}
++// SPDX-License-Identifier: GPL-3.0-or-later
++static bool choose_switch(const std::string &arg,bool &launch) {
++    Lock lock(guard);
++    launch=false;
++    if (!ordered.active || phase!=Phase::ready || expired() || motion.linked ||
++        require_both || require_switch) { discard();return false; }
++    if (!shown) return false;
++    auto &item=yudi_approve::current();
++    if (arg=="switch_previous" || arg=="switch_next") {
++        if (!(arg=="switch_next" ? item.next() : item.previous())) {
++            discard();return false;
++        }
++    } else if (arg=="switch_confirm") {
++        if (ordered.first.empty()) {
++            ordered.first=item.label();
++            ordered.address=item.detail();
++            if (ordered.first.empty() || ordered.address.empty() ||
++                !item.confirmFirst() || item.committed) { discard();return false; }
++            // Never advance the cursor or grant B on a repeated gesture.
++        } else {
++            if (ordered.address==item.detail()) return false;
++            if (!item.confirmSecond() || !item.committed) { discard();return false; }
++            phase=Phase::confirmed;
++            launch=require_switch=true;
++        }
++    } else { discard();return false; }
++    reset_frame();
++    return true;
++}
++static bool choose(const std::string &arg) {
++    if (in_switch()) return false;
++    Lock lock(guard);
++    if (phase!=Phase::ready || expired()) { discard();return false; }
++    if (!shown) return false;
++    auto &item=yudi_approve::current();
++    if (arg=="wifi_accept") {
++        if (!item.confirm() || !item.committed) {discard();return false;}
++        phase=Phase::confirmed;
++    } else {
++        if (arg=="wifi_next") item.next();
++        else item.previous();
++        if (item.label().empty() || item.detail().empty()) { discard();return false; }
++    }
++    reset_frame();
++    return true;
++}
++} // namespace yudi_wifi_menu
++
++void yudi_wifi_cancel() {
++    auto &ticket=yudi_pick::current();
++    if (ticket.first && !ticket.committed) ticket.clear();
++    using namespace yudi_wifi_menu;
++    Lock lock(guard);
++    discard();
++}
++static bool yudi_wifi_page() {
++    const auto page=PageManager::GetCurrentPage();
++    return page=="yudi_switch_review" || page=="yudi_wifi_review" || page=="yudi_combined_review" || page=="yudi_pick_review" || page=="yudi_onboard_review";
++}
++static void yudi_wifi_refresh() {
++    using namespace yudi_wifi_menu;
++    if (!yudi_wifi_page()) return;
++    const bool safe=local();
++    Lock lock(guard);
++    auto &ticket=yudi_pick::current();
++    if (ticket.first && !ticket.committed && (!safe || !ticket.visible())) {
++        ticket.clear();
++        reset_frame();
++    }
++    if (!safe || expired() || invalid()) discard();
++    if (dirty) { gForceRender.set_value(1);dirty=false; }
++}
++static void yudi_wifi_flipped() {
++    using namespace yudi_wifi_menu;
++    if (!yudi_wifi_page()) return;
++    Lock lock(guard);
++    if (phase==Phase::idle && painted==24u && yudi_pick::current().first &&
++        yudi_pick::current().visible()) shown=true;
++    if (phase==Phase::ready && painted==(ordered.active?227u:motion.linked?31u:3u) && !expired() && !invalid()) shown=true;
++    painted=0;
++}
++void yudi_combined_painted(const std::string &field) {
++    using namespace yudi_wifi_menu;
++    if (PageManager::GetCurrentPage()=="yudi_onboard_review") {
++        Lock lock(guard);
++        if (field=="YUDI_PRIVATE_NAME") painted|=8;
++        if (field=="YUDI_PRIVATE_CODE") painted|=16;
++        return;
++    }
++    if (PageManager::GetCurrentPage()!="yudi_combined_review") return;
++    Lock lock(guard);
++    if (phase!=Phase::ready || !motion.linked) return;
++    if (field=="YUDI_PRIVATE_OPERATION") painted|=4;
++    if (field=="YUDI_PRIVATE_NAME") painted|=8;
++    if (field=="YUDI_PRIVATE_CODE") painted|=16;
++}
++// SPDX-License-Identifier: GPL-3.0-or-later
++std::string yudi_switch_text(const std::string &field) {
++    using namespace yudi_wifi_menu;
++    const bool safe=in_switch() && local();
++    Lock lock(guard);
++    if (!safe || expired()) discard();
++    if (!ordered.active) return {};
++    if (phase==Phase::empty && field=="YUDI_SWITCH_FIRST")
++        return ordered.unmatched ? "需要配套的桌面确认版，不能授权" : "需要两个不同的开放热点";
++    if (phase!=Phase::ready) return {};
++    const bool first=ordered.first.empty();
++    if (field=="YUDI_SWITCH_FIRST") {
++        painted|=32u;
++        return first ? "先选择第一个热点 A" : "已选 A  "+ordered.first;
++    }
++    if (field=="YUDI_SWITCH_ADDRESS") {
++        painted|=64u;
++        return first ? "两个热点都需在桌面单独确认" : ordered.address;
++    }
++    if (field=="YUDI_SWITCH_DECISION") {
++        painted|=128u;
++        if (first) return "滑动确认 A，下一步选 B";
++        if (ordered.address==yudi_approve::current().detail()) return "请翻页选择地址不同的 B";
++        return "滑动确认 B 并启动 macOS";
++    }
++    return {};
++}
++std::string yudi_wifi_text(bool detail) {
++    using namespace yudi_wifi_menu;
++    const bool safe=yudi_wifi_page() && local();
++    Lock lock(guard);
++    if (!safe || expired() || invalid()) discard();
++    if (phase==Phase::ready) {
++        painted|=detail?2u:1u;
++        auto &item=yudi_approve::current();
++        return detail?item.detail():item.label();
++    }
++    if (detail || (ordered.active && phase==Phase::empty)) return {};
++    if (phase==Phase::scanning) return "正在扫描，可随时返回";
++    if (phase==Phase::empty) return "没找到可用的开放热点，请返回重试";
++    return "授权已取消或过期，请返回重试";
++}
++
++struct YudiRecoveryHost {
++    bool idle() {
++        return yudi::consumer_gone("/sys/module/xnu", "/tmp/yudi-recovery-live");
++    }
++    bool ready() {
++        return geteuid() == 0 &&
++               android::base::GetProperty("ro.product.device", "") == "yudi" &&
++               !DataManager::GetIntValue(TW_ACTION_BUSY) &&
++               !DataManager::GetIntValue(TW_ZIP_QUEUE_COUNT) &&
++               !Fox_Remote_State::CommandActive(orsout != nullptr) &&
++               !Fox_Remote_State::ScreenStreamActive() &&
++               !DataManager::GetIntValue("tw_yudi_automated") &&
++               !DataManager::GetIntValue("tw_action_thread_running") &&
++               !DataManager::GetIntValue("tw_enable_fastboot") &&
++               DataManager::GetStrValue("tw_back") != "fastboot" &&
++               DataManager::GetIntValue(TW_IS_DECRYPTED) == 1 &&
++               android::base::GetProperty("twrp.user.0.decrypt", "") == "1" &&
++               PartitionManager.Is_Mounted_By_Path("/data") &&
++               !TWFunc::Path_Exists("/tmp/openrecoveryscript") &&
++               !TWFunc::Path_Exists("/data/cache/recovery/openrecoveryscript") &&
++               yudi_touch_ready() && idle();
++    }
++    int code = 0;
++    bool command(bool check) {
++        auto &p=yudi_pick::current();
++        const bool ok=yudi_wifi_menu::preflight() &&
++                      (check || !p.committed || p.arm()) &&
++                      yudi_wifi_menu::handoff(check) &&
++                      yudi_wifi_menu::switch_command(check, &code);
++        if (!ok && (yudi_wifi_menu::require_both || yudi_wifi_menu::require_switch)) yudi_wifi_cancel();
++        return ok;
++    }
++    void release_input() { ev_exit(); }
++    bool paused_mtp = false;
++    bool release_display() {
++        if (!yudi_display_handoff(true)) return false;
++        paused_mtp = PartitionManager.Pause_MTP_For_Yudi();
++        LOGINFO("YUDI_RECOVERY_MTP=%s\n", paused_mtp ? "paused" : "unchanged");
++        return true;
++    }
++    bool resume_display() { return yudi_display_handoff(false); }
++    bool resume_input() {
++        if (paused_mtp) {
++            paused_mtp = false;
++            bool restored = PartitionManager.Enable_MTP();
++            LOGINFO("YUDI_RECOVERY_MTP=%s\n", restored ? "restored" : "restore-failed");
++        }
++        if (ev_init() == 0 && yudi_touch_ready()) return true;
++        ev_exit();
++        return false;
++    }
++    void pause() { sleep(2); }
++};
++
++void yudi_discard_pick() {
++    auto &p=yudi_pick::current();
++    if (!p.committed) p.clear();
++}
++bool yudi_pick_visible() {
++    auto &p=yudi_pick::current();
++    if (p.visible() && gRecorder==-1 && !Fox_Remote_State::ScreenStreamActive() &&
++        !Fox_Remote_State::CommandActive(orsout!=nullptr) &&
++        DataManager::GetIntValue(TW_IS_DECRYPTED)==1) return true;
++    yudi_discard_pick();
++    return false;
++}
++void yudi_choose_file(const std::string &file) {
++    YudiRecoveryHost host;
++    if (!yudi_main || yudi_requested || !host.ready() ||
++        PageManager::GetCurrentPage()!="yudi_pick_select" ||
++        !yudi_pick::current().choose(file)) {
++        yudi_discard_pick();
++        gui_err("yudi_file_invalid=Choose a regular file of at most 64 MiB.");
++        return;
++    }
++    gui_changePage("yudi_pick_review");
++}
++
++int GUIAction::yudiHost(std::string arg)
++{
++    YudiRecoveryHost host;
++    // The read-only helper has a private review. Never reuse a document
++    // ticket or an earlier radio selection, even during a cancelled scan.
++    const bool on_first=PageManager::GetCurrentPage()=="yudi_onboard_review";
++    if (on_first || yudi_pick::current().first || arg=="onboard" || arg=="onboard_accept") {
++        using namespace yudi_wifi_menu;
++        auto &ticket=yudi_pick::current();
++        auto abandon=[&]() {
++            yudi_wifi_cancel();
++            if (!ticket.committed) ticket.clear();
++            gui_changePage("main");
++            return 1;
++        };
++        if (yudi_requested || ticket.committed) return 1;
++        if (simulate || !yudi_main || !local() || !host.ready()) return abandon();
++        bool independent;
++        {
++            Lock lock(guard);
++            independent=phase==Phase::idle && !motion.linked && !require_both;
++        }
++        if (!independent) return abandon();
++        if (arg=="onboard" && !on_first && !ticket.visible() && !ticket.first) {
++            if (!yudi_pick::available() || !ticket.choose_first()) {
++                gui_err("yudi_onboard_missing=Read-only Finder package unavailable.");
++                return abandon();
++            }
++            { Lock lock(guard); reset_frame(); }
++            gui_changePage("yudi_onboard_review");
++            if (PageManager::GetCurrentPage()!="yudi_onboard_review") return abandon();
++            return 0;
++        }
++        if (arg!="onboard_accept" || !on_first || !ticket.first || !shown ||
++            !ticket.confirm()) return abandon();
++        gr_color(0,0,0,255);
++        gr_fill(0,0,gr_fb_width(),gr_fb_height());
++        gr_flip();
++        yudi_requested=true;
++        DataManager::SetValue("tw_gui_done",1);
++        return 0;
++    }
++// SPDX-License-Identifier: GPL-3.0-or-later
++    if (yudi_wifi_menu::in_switch() || arg.compare(0,7,"switch_")==0) {
++        auto abandon=[]() {
++            yudi_wifi_cancel();
++            return 1;
++        };
++        auto &file=yudi_pick::current();
++        if (simulate || !yudi_main || yudi_requested || !host.ready() ||
++            !yudi_wifi_menu::local() || file.first || file.committed || file.visible())
++            return abandon();
++        if (arg=="switch_scan") {
++            // The reboot overlay has already dismissed itself.
++            if (yudi_wifi_page() || !yudi_wifi_menu::begin(true))
++                return abandon();
++            gui_changePage("yudi_switch_review");
++            if (!yudi_wifi_menu::in_switch()) return abandon();
++            return 0;
++        }
++        if (!yudi_wifi_menu::in_switch()) return abandon();
++        bool launch=false;
++        if (!yudi_wifi_menu::choose_switch(arg,launch)) return 1;
++        if (!launch) return 0;
++        gr_color(0,0,0,255);
++        gr_fill(0,0,gr_fb_width(),gr_fb_height());
++        gr_flip();
++        yudi_requested=true;
++        DataManager::SetValue("tw_gui_done",1);
++        return 0;
++    }
++    const bool on_pair=PageManager::GetCurrentPage()=="yudi_combined_review";
++    if (on_pair || arg.compare(0,9,"combined_")==0) {
++        auto &file=yudi_pick::current();
++        auto abandon=[&]() {
++            yudi_wifi_cancel();
++            if (!file.committed) file.clear();
++            gui_changePage("main");
++            return 1;
++        };
++        if (simulate || !yudi_main || yudi_requested || !yudi_wifi_menu::local() ||
++            !host.ready() || !file.visible()) return abandon();
++        if (arg=="combined_scan") {
++            if (PageManager::GetCurrentPage()!="yudi_pick_review" ||
++                !yudi_wifi_menu::begin() || !yudi_wifi_menu::attach()) return abandon();
++            gui_changePage("yudi_combined_review");
++            if (PageManager::GetCurrentPage()!="yudi_combined_review") return abandon();
++            return 0;
++        }
++        if (!on_pair || !yudi_wifi_menu::selected() ||
++            (arg!="combined_accept" && arg!="combined_next" && arg!="combined_previous"))
++            return abandon();
++        if (!yudi_wifi_menu::choose("wifi_"+arg.substr(9))) return abandon();
++        if (arg!="combined_accept") return 0;
++        if (!yudi_wifi_menu::join()) return abandon();
++        gr_color(0,0,0,255);
++        gr_fill(0,0,gr_fb_width(),gr_fb_height());
++        gr_flip();
++        yudi_requested=true;
++        DataManager::SetValue("tw_gui_done",1);
++        return 0;
++    }
++    if (arg=="wifi_scan") {
++        if (simulate || !yudi_main || yudi_requested ||
++            !yudi_wifi_menu::local() || !host.ready() || yudi_pick::current().committed)
++            return 1;
++        yudi_pick::current().clear();
++        if (!yudi_wifi_menu::begin()) {
++            gui_err("yudi_wifi_busy=Scan still finishing. Try again shortly.");
++            return 1;
++        }
++        gui_changePage("yudi_wifi_review");
++        if (!yudi_wifi_page()) { yudi_wifi_cancel();return 1; }
++        return 0;
++    }
++    if (arg=="wifi_previous" || arg=="wifi_next" || arg=="wifi_accept") {
++        if (PageManager::GetCurrentPage()!="yudi_wifi_review" || simulate || !yudi_main || yudi_requested ||
++            !yudi_wifi_menu::local() || !host.ready()) {
++            yudi_wifi_cancel();
++            return 1;
++        }
++        if (!yudi_wifi_menu::choose(arg)) return 1;
++        if (arg!="wifi_accept") return 0;
++        gr_color(0,0,0,255);
++        gr_fill(0,0,gr_fb_width(),gr_fb_height());
++        gr_flip();
++        yudi_requested=true;
++        DataManager::SetValue("tw_gui_done",1);
++        return 0;
++    }
++    yudi_wifi_cancel();
++    auto &p=yudi_pick::current();
++    const auto page=PageManager::GetCurrentPage();
++    if (arg=="select" || arg=="inbox") {
++        p.clear();
++        // reboot is an overlay and its action just dismissed it.
++        if (simulate || gRecorder!=-1 || !yudi_main || yudi_requested || !host.ready()) return 1;
++        if (!yudi_pick::available()) {
++            gui_err("yudi_file_missing=File helper missing or unreadable.");
++            return 1;
++        }
++        if (arg=="select") {
++            int dir=yudi_pick::download(yudi_pick::root);
++            if (dir<0) {
++                gui_err("yudi_download_unavailable=Download folder unavailable.");
++                return 1;
++            }
++            close(dir);
++            DataManager::SetValue("tw_yudi_download",yudi_pick::root);
++            return gui_changePage("yudi_pick_select");
++        }
++        if (!p.choose("")) return 1;
++        return gui_changePage("yudi_pick_review");
++    }
++    if (arg=="pick") {
++        if (page!="yudi_pick_review" || gRecorder!=-1 || simulate || !yudi_main || yudi_requested ||
++            !host.ready() || !p.confirm()) {
++            p.clear();
++            return gui_changePage("main");
++        }
++        // Erase the visible confirmation before the long preflight.
++        gr_color(0,0,0,255);
++        gr_fill(0,0,gr_fb_width(),gr_fb_height());
++        gr_flip();
++        yudi_requested=true;
++        DataManager::SetValue("tw_gui_done",1);
++        return 0;
++    }
++    p.clear();
++    if (arg != "start" || simulate || !yudi_main || yudi_requested ||
++        PageManager::GetCurrentPage() != "yudi_native" || !host.ready()) {
++        gui_err("yudi_blocked=Unlock user 0 in a fresh, idle recovery session.");
++        return 1;
++    }
++    yudi_requested = true;
++    DataManager::SetValue("tw_gui_done", 1);
++    return 0;
++}
++
++int GUIAction::yudiStatus(std::string arg)
++{
++    if (arg != "read" || PageManager::GetCurrentPage() != "yudi_status")
++        return 1;
++    YudiRecoveryHost host;
++    yudi::History last{"yudi_history_blocked", "", ""};
++    if (!simulate && yudi_main && !yudi_requested && getegid() == 0 && host.ready())
++        last = yudi::history("/data/adb/yudi-macos");
++    // Display only. Always replace all three values, even when locked.
++    DataManager::SetValue("tw_yudi_summary", gui_lookup(last.summary, "No verified result"));
++    DataManager::SetValue("tw_yudi_detail", last.detail.empty() ? std::string() :
++                          gui_lookup(last.detail, "Check the last step"));
++    DataManager::SetValue("tw_yudi_code", last.code);
++    return 0;
++}
++
++int GUIAction::yudiRestore(std::string arg)
++{
++    static yudi::Restore shown;
++    if (PageManager::GetCurrentPage() != "yudi_restore" || yudi_requested) return 1;
++    YudiRecoveryHost host;
++    yudi::Restore pair;
++    if (!simulate && yudi_main && getegid() == 0 && host.ready())
++        pair = yudi::review("/data/adb/yudi-macos");
++    if (arg == "preview") {
++        shown = pair;
++        DataManager::SetValue("tw_yudi_can_restore", pair.valid() ? 1 : 0);
++        DataManager::SetValue("tw_yudi_from", pair.current.substr(0,16));
++        DataManager::SetValue("tw_yudi_to", pair.previous.substr(0,16));
++        return 0;
++    }
++    if (arg != "apply" || !shown.valid() || shown.current != pair.current ||
++        shown.previous != pair.previous ||
++        DataManager::GetStrValue("tw_yudi_from") != pair.current.substr(0,16) ||
++        DataManager::GetStrValue("tw_yudi_to") != pair.previous.substr(0,16)) {
++        shown = {};
++        DataManager::SetValue("tw_yudi_can_restore", 0);
++        return 1;
++    }
++    yudi_restore = shown;
++    shown = {};
++    yudi_requested = true;
++    DataManager::SetValue("tw_gui_done", 1);
++    return 0;
++}
++
++static int yudi_run_page(const char *page_name, const int allow_commands, int stop_on_page_done)
+ {
+ 	if (!gGuiInitialized)
+ 		return -1;
+@@ -1181,6 +1828,56 @@ extern "C" int gui_startPage(const char *page_name, const int allow_commands, in
+ 	return runPages(page_name, stop_on_page_done);
+ }
+ 
++extern "C" int gui_startPage(const char *page_name, const int allow_commands, int stop_on_page_done)
++{
++    bool resumed = false;
++    for (;;) {
++        yudi_main = allow_commands && !stop_on_page_done && page_name &&
++            (!strcmp(page_name, "main") || !strcmp(page_name, "reapply_settings") ||
++             !strcmp(page_name, "yudi_result"));
++        int rc = yudi_run_page(page_name, allow_commands, stop_on_page_done);
++        yudi_main = false;
++        if (!yudi_requested) {
++            yudi_wifi_cancel();
++            if (!resumed || (rc == 0 && !DataManager::GetStrValue("tw_reboot_arg").empty()))
++                return rc;
++            // Even failed GUI recovery must not fall through to rb_system.
++            sleep(2);
++            continue;
++        }
++        yudi_requested = false;
++        resumed = true;
++        page_name = "main";
++        DataManager::SetValue("tw_gui_done", 0);
++        DataManager::SetValue("tw_reboot_arg", "");
++        YudiRecoveryHost host;
++        if (!yudi_restore.current.empty()) {
++            const auto request = yudi_restore;
++            yudi_restore = {};
++            // Channels closed. No display handoff, reboot, or guest launch.
++            bool ok = host.ready() && yudi::restore_command(request);
++            DataManager::SetValue("tw_yudi_result", ok ? "restore" : "refused");
++            page_name = "yudi_result";
++        } else if (!yudi::handoff(host)) {
++            if (host.code == 72 || host.code == 73 || host.code == 74) {
++                DataManager::SetValue("tw_yudi_result", std::to_string(host.code));
++                page_name = "yudi_result";
++            } else {
++                gui_err("yudi_failed=Start failed. Initial checks do not update history.");
++            }
++        }
++        yudi_wifi_cancel();
++        yudi_wifi_menu::require_both=false;
++        yudi_wifi_menu::require_switch=false;
++        auto &request=yudi_pick::current();
++        if ((request.committed || request.result!=-2) && request.result!=0)
++            gui_err("yudi_file_unconfirmed=No file receipt. Check destination before retrying.");
++        request.result=-2;
++        request.clear();
++        blankTimer.resetTimerAndUnblank();
++    }
++}
++
+ 
+ extern "C" void set_scale_values(float w, float h)
+ {
+diff --git a/gui/objects.hpp b/gui/objects.hpp
+index 998a0bec45053fc86b36ef77fe4e7ff29bbfe9bf..7590d6b678df71dd7fa6b12610f7c41d89941efc 100644
+--- a/gui/objects.hpp
++++ b/gui/objects.hpp
+@@ -559,6 +559,9 @@ protected:
+ 	static std::set<std::string> setActionsRunningInCallerThread;
+ 
+ 	// GUI actions
++	int yudiHost(std::string arg);
++	int yudiStatus(std::string arg);
++	int yudiRestore(std::string arg);
+ 	int reboot(std::string arg);
+ 	int home(std::string arg);
+ 	int key(std::string arg);
+diff --git a/gui/pages.cpp b/gui/pages.cpp
+index 18c30f657e46e9091a0868cf5c1544dbee064f13..eec30bf4342ecb2fecee74b48580e4d9df1ea80c 100755
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -1120,6 +1120,8 @@ int Page::SetKeyBoardFocus(int inFocus)
+ 
+ void Page::SetPageFocus(int inFocus)
+ {
++    extern void yudi_wifi_cancel();
++    if (!inFocus && (GetName()=="yudi_switch_review" || GetName()=="yudi_wifi_review" || GetName()=="yudi_combined_review" || GetName()=="yudi_onboard_review")) { yudi_wifi_cancel(); }
+ 	// Render remaining objects
+ 	std::vector<RenderObject*>::iterator iter;
+ 	for (iter = mRenders.begin(); iter != mRenders.end(); iter++)
+@@ -1460,6 +1462,11 @@ int PageSet::SetPage(std::string page)
+ 
+ int PageSet::SetOverlay(Page* page)
+ {
++    extern void yudi_wifi_cancel();
++    if (page && mCurrentPage && (mCurrentPage->GetName()=="yudi_switch_review" || mCurrentPage->GetName()=="yudi_wifi_review" ||
++        mCurrentPage->GetName()=="yudi_combined_review" || mCurrentPage->GetName()=="yudi_onboard_review")) {
++        yudi_wifi_cancel();
++    }
+ 	// Re-entrancy guard: SetOverlay runs NotifyVarChange on the overlay's
+ 	// objects, which can run an <action> that requests an overlay again. That
+ 	// would recurse until the stack overflows. Block only the nested call (a
+@@ -2093,6 +2100,8 @@ void PageManager::SetStartPage(const std::string& page_name) {
+ 
+ int PageManager::ChangePage(std::string name)
+ {
++    extern void yudi_discard_pick();
++    if (name!="yudi_pick_review" && name!="yudi_combined_review" && name!="yudi_onboard_review") yudi_discard_pick();
+ 	DataManager::SetValue("tw_operation_state", 0);
+ 	int ret = (mCurrentSet ? mCurrentSet->SetPage(name) : -1);
+ 	return ret;
+diff --git a/gui/pick.hpp b/gui/pick.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..777123f32adb6f486d6879f87156b7ccf20246d9
+--- /dev/null
++++ b/gui/pick.hpp
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// OrangeFox keeps the selection in process memory until one real guest SYN.
++// Nothing secret is passed through DataManager, the shell or the filesystem.
++#pragma once
++#include <cerrno>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <ctime>
++#include <cstdlib>
++#include <fcntl.h>
++#include <grp.h>
++#include <poll.h>
++#include <signal.h>
++#include <string>
++#include <sys/prctl.h>
++#include <sys/random.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++namespace yudi_pick {
++#ifdef YUDI_PICK_TEST
++static constexpr const char *base = ".";
++static constexpr const char *root = "./Download";
++static constexpr const char *inbox = "./inbox";
++#else
++static constexpr const char *base = "/tmp/yudi-file-pick";
++static constexpr const char *root = "/data/media/0/Download";
++static constexpr const char *inbox = "/data/adb/yudi-macos/file-inbox";
++#endif
++inline uid_t actor() {
++#ifdef YUDI_PICK_TEST
++    return geteuid();
++#else
++    return 2000;
++#endif
++}
++inline int64_t tick() {
++    timespec t{};
++    return clock_gettime(CLOCK_BOOTTIME,&t) ? -1 :
++           static_cast<int64_t>(t.tv_sec)*1000+t.tv_nsec/1000000;
++}
++inline void wipe(char *s,size_t n) {
++    volatile char *p=s;
++    while(n--) *p++=0;
++}
++inline void drop(int &fd) {
++    if(fd>=0) close(fd);
++    fd=-1;
++}
++inline bool matched_actor_dir(int fd) {
++    struct stat st{};
++    return fd>=0 && !fstat(fd,&st) && S_ISDIR(st.st_mode) &&
++           (st.st_mode&0777)==0700 && st.st_uid==actor() && st.st_gid==actor();
++}
++
++// Use descriptors for every component. Only direct children of the
++// allowlisted download directory can be selected in this candidate.
++inline int folder(const char *path,bool create_leaf=false) {
++    int dir=open(*path=='/'?"/":".",O_RDONLY|O_DIRECTORY|O_CLOEXEC);
++    const char *start=path+(*path=='/'?1:2);
++    while(dir>=0) {
++        const char *slash=strchr(start,'/');
++        std::string part(start,slash?static_cast<size_t>(slash-start):strlen(start));
++        if(part.empty()||part=="."||part=="..") {drop(dir);return -1;}
++        bool created=create_leaf && !slash && mkdirat(dir,part.c_str(),0700)==0;
++        int next=openat(dir,part.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_DIRECTORY);
++        close(dir);
++        if(created && next>=0 && fchown(next,actor(),actor())) drop(next);
++        if(!slash) return next;
++        dir=next;
++        start=slash+1;
++    }
++    return -1;
++}
++
++inline bool valid_name(const std::string &name) {
++    if(name.empty() || name[0]=='.' || name.size()>255 ||
++       name.find_first_of("/\\")!=std::string::npos) return false;
++    for(unsigned char c:name) if(c<32||c==127) return false;
++    return true;
++}
++inline bool regular(const struct stat &st) {
++    return S_ISREG(st.st_mode) && st.st_nlink==1 && st.st_size>=0 &&
++           st.st_size<=64*1024*1024;
++}
++// A changed or missing Download must never fall back to its parent.
++inline int download(const std::string &path) { return path==root ? folder(root) : -1; }
++inline bool listable(int dir,const std::string &name,struct stat &st) {
++    return valid_name(name) &&
++           !fstatat(dir,name.c_str(),&st,AT_SYMLINK_NOFOLLOW) && regular(st);
++}
++inline bool live(pid_t session) {
++    if(!session) return true; // isolated replay
++    siginfo_t state{};
++    int rc;
++    do { rc=waitid(P_PID,session,&state,WEXITED|WNOHANG|WNOWAIT); }
++    while(rc<0 && errno==EINTR);
++    return !rc && !state.si_pid; // leave the recovery command waitable
++}
++// Inspect the actual staged runtime before handing off the display. An
++// inherited root shell environment is not a substitute for these files.
++inline bool installed(int dir,uid_t owner) {
++    struct stat st{};
++    if(dir<0 || fstat(dir,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=owner ||
++       (st.st_mode&0022) || !(st.st_mode&(st.st_gid==actor()?0010:0001))) return false;
++    for(const char *file:{"ld-linux-aarch64.so.1","libc.so.6","libcrypto.so.3","yudi-file-picked"}) {
++        if(fstatat(dir,file,&st,AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
++           st.st_uid!=owner || (st.st_mode&0022)) return false;
++        mode_t need=!strcmp(file,"ld-linux-aarch64.so.1")?5:4;
++        if(st.st_gid==actor()) need<<=3;
++        if((st.st_mode&need)!=need) return false;
++    }
++    return true;
++}
++static constexpr const char *runtime="/system/bin/yudi-files";
++inline bool available() {
++#ifdef YUDI_PICK_TEST
++    return true;
++#else
++    int dir=open(runtime,O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
++    bool ok=installed(dir,0);
++    drop(dir);
++    return ok;
++#endif
++}
++
++struct Pick {
++    int selected=-1, listener=-1, work=-1;
++    int result=-2; // retained only until OrangeFox has its display back
++    int64_t until=0;
++    struct stat chosen{};
++    bool first=false, sending=false, committed=false, made=false, bound=false, work_created=false;
++    std::string name;
++    char code[17]{};
++    Pick()=default;
++    Pick(const Pick&)=delete;
++    Pick& operator=(const Pick&)=delete;
++    ~Pick(){clear();}
++    void clear() {
++        wipe(code,sizeof(code));
++        drop(listener); drop(work); drop(selected);
++        if(bound) unlink((std::string(base)+"/owner").c_str());
++        if(work_created) rmdir((std::string(base)+"/work").c_str());
++        if(made) rmdir(base);
++        until=0; committed=made=bound=work_created=false;
++        first=false; sending=false; name.clear();
++    }
++    bool choose(const std::string &path) {
++        clear();
++        int64_t now=tick();
++        if(now<0) return false;
++        sending=!path.empty();
++        if(sending) {
++            const auto prefix=std::string(root)+"/";
++            if(path.compare(0,prefix.size(),prefix)) return false;
++            name=path.substr(prefix.size());
++            if(!valid_name(name)) return false;
++            int dir=folder(root);
++            if(dir<0) return false;
++            selected=openat(dir,name.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
++            close(dir);
++            struct stat st{};
++            if(selected<0 || fstat(selected,&st) || !regular(st)) { clear();return false; }
++            chosen=st;
++        } else {
++            name="FromMac-"+std::to_string(now)+".bin";
++        }
++#ifdef YUDI_PICK_TEST
++        memcpy(code,"0123456789abcdef",16);
++#else
++        unsigned char buf[8]{};
++        if(getrandom(buf,sizeof(buf),0)!=static_cast<ssize_t>(sizeof(buf))) {
++            wipe(reinterpret_cast<char*>(buf),sizeof(buf)); clear();return false;
++        }
++        for(unsigned i=0;i<16;i++)
++            code[i]="0123456789abcdef"[(buf[i/2]>>(i%2?0:4))&15];
++        wipe(reinterpret_cast<char*>(buf),sizeof(buf));
++#endif
++        until=now+120000;
++        return true;
++    }
++    bool choose_first() {
++        // Generate the same short-lived, user-confirmed ticket as an export.
++        if (!choose("")) return false;
++        name="Yudi-Exchange.zip";
++#ifdef YUDI_PICK_TEST
++        int dir=folder("./runtime");
++        uid_t owner=geteuid();
++#else
++        int dir=folder(runtime);
++        uid_t owner=0;
++#endif
++        struct stat d{};
++        struct stat helper{};
++        if (dir>=0 && !fstat(dir,&d) && d.st_uid==owner && !(d.st_mode&0022) &&
++            !fstatat(dir,"yudi-file-first",&helper,AT_SYMLINK_NOFOLLOW) &&
++            S_ISREG(helper.st_mode) && helper.st_uid==owner && (helper.st_mode&07777)==0755)
++            selected=openat(dir,name.c_str(),O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
++        drop(dir);
++        if (selected<0 || fstat(selected,&chosen) || !regular(chosen) ||
++            chosen.st_uid!=owner || (chosen.st_mode&0777)!=0644 ||
++            !chosen.st_size || chosen.st_size>1048576) { clear();return false; }
++        first=sending=true;
++        return true;
++    }
++    bool visible() const {
++        int64_t now=tick();
++        return !committed && code[0] && now>=0 && now<until;
++    }
++    bool confirm() {
++        if(!visible()) { clear();return false; }
++        int64_t now=tick();
++        if(now<0 || now>=until) { clear();return false; }
++        committed=true;
++        result=-1;
++        until=now+900000;
++        return true;
++    }
++    bool arm() {
++        if(!committed || listener>=0 || tick()<0 || tick()>=until) return false;
++        if(!sending) {
++            selected=folder(inbox,true);
++            if(!matched_actor_dir(selected)) return false;
++        }
++#ifndef YUDI_PICK_TEST
++        if(mkdir(base,0700)) return false;
++        made=true;
++#endif
++        const std::string path=std::string(base)+"/work";
++        if(mkdir(path.c_str(),0700)) return false;
++        work_created=true;
++        work=open(path.c_str(),O_DIRECTORY|O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
++        if(work<0||fchown(work,actor(),actor())||!matched_actor_dir(work)) return false;
++        sockaddr_un addr{};
++        addr.sun_family=AF_UNIX;
++        snprintf(addr.sun_path,sizeof(addr.sun_path),"%s/owner",base);
++        listener=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
++        if(listener<0||::bind(listener,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))) return false;
++        bound=true;
++        return !listen(listener,1);
++    }
++    bool waiting(int fd,pid_t session) const {
++        for(;;) {
++            int64_t now=tick();
++            if(now<0||now>=until) return false;
++            if(!live(session)) return false;
++            pollfd p{fd,POLLIN,0};
++            int rc=poll(&p,1,static_cast<int>(until-now<500?until-now:500));
++            if(rc<0 && errno!=EINTR) return false;
++            if(rc==1) return p.revents==POLLIN;
++        }
++    }
++    int run_child(int client,pid_t session) {
++        struct stat st{};
++        if (sending && (fstat(selected,&st)||st.st_nlink!=1||st.st_size!=chosen.st_size||
++            st.st_ctim.tv_sec!=chosen.st_ctim.tv_sec||st.st_ctim.tv_nsec!=chosen.st_ctim.tv_nsec))
++            return -1;
++        int allow[2]={-1,-1},secret[2]={-1,-1};
++        if(pipe2(allow,O_CLOEXEC)||pipe2(secret,O_CLOEXEC)) {
++            drop(allow[0]);drop(allow[1]);return -1;
++        }
++        // No file name or code goes in argv. Reserve high duplicates before
++        // remapping descriptors so a GUI fd number cannot collide with 3..6.
++        int fds[5]={allow[0],selected,secret[0],client,work};
++        const int target[5]={0,3,4,5,6};
++        std::string approval=sending?"ALLOW\n":"ALLOW "+name+"\n";
++        bool ok=write(allow[1],approval.data(),approval.size())==static_cast<ssize_t>(approval.size()) &&
++                write(secret[1],code,16)==16;
++        wipe(code,sizeof(code));
++        drop(secret[1]);
++#ifdef YUDI_PICK_TEST
++        const char *qemu=getenv("QEMU_AARCH64"),*userdir=getenv("YUDI_PICK_USER");
++        ok=ok && qemu && userdir;
++        std::string lib=userdir?userdir:"";
++#else
++        std::string lib=runtime;
++#endif
++        const std::string loader=lib+"/ld-linux-aarch64.so.1",agent=lib+(first?"/yudi-file-first":"/yudi-file-picked");
++        const pid_t parent=getpid();
++        const int64_t started=tick();
++        pid_t child=ok && started>=0 && started<until && live(session)?fork():-1;
++        if(child==0) {
++            for(auto &fd:fds) if((fd=fcntl(fd,F_DUPFD_CLOEXEC,10))<0) _exit(2);
++            for(int i=0;i<5;i++) if(dup2(fds[i],target[i])!=target[i]) _exit(2);
++            // Do not inherit the recovery logger, shell or open partition fds.
++            int devnull=open("/dev/null",O_WRONLY|O_CLOEXEC);
++            if(devnull<0 || dup2(devnull,1)!=1 || dup2(devnull,2)!=2) _exit(2);
++#ifdef __NR_close_range
++            if(syscall(__NR_close_range,7u,~0u,0))
++#endif
++            {
++                long top=sysconf(_SC_OPEN_MAX);
++                if(top<0) _exit(2);
++                for(int i=7;i<top;i++) close(i);
++            }
++#ifndef YUDI_PICK_TEST
++            if(prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0) || setgroups(0,nullptr) ||
++               setgid(2000) || setuid(2000) || getuid()!=2000 || geteuid()!=2000 ||
++               getgid()!=2000 || getegid()!=2000) _exit(2);
++#endif
++            // setuid clears the parent signal. Arm it only after dropping.
++            if(prctl(PR_SET_PDEATHSIG,SIGTERM,0,0,0) || getppid()!=parent) _exit(2);
++#ifndef YUDI_PICK_TEST
++            char locale[]="LC_ALL=C",home[]="HOME=.";
++            char *env[]={locale,home,nullptr};
++            execle(loader.c_str(),"ld-linux-aarch64.so.1","--library-path",lib.c_str(),agent.c_str(),first?"first":sending?"send":"receive",
++                   "90","1",static_cast<char*>(nullptr),env);
++#else
++            execl(qemu,qemu,loader.c_str(),"--library-path",lib.c_str(),agent.c_str(),first?"first":sending?"send":"receive","90","1",static_cast<char*>(nullptr));
++#endif
++            _exit(2);
++        }
++        drop(allow[0]);drop(secret[0]);drop(selected);
++        int status=0;
++        int64_t grace=0;
++        bool signalled=false;
++        while(child>0) {
++            pid_t rc=waitpid(child,&status,WNOHANG);
++            if(rc==child) {drop(allow[1]);return WIFEXITED(status)?WEXITSTATUS(status):-1;}
++            if(rc<0) { if(errno==EINTR) continue;break; }
++            // Only our own unreaped controller is cancellable. Close approval
++            // first so it can drain ACKs and undo its own temporary output.
++            int64_t now=tick();
++            if(allow[1]>=0 && (!live(session) || now<started || now-started>=95000)) {
++                drop(allow[1]);
++                grace=now+2000;
++            }
++            if(allow[1]<0 && (now<started || now>=grace)) {
++                kill(child,signalled?SIGKILL:SIGTERM);
++                signalled=true;
++                grace=now+2000;
++            }
++            poll(nullptr,0,50);
++        }
++        drop(allow[1]);
++        return -1;
++    }
++    int serve(pid_t session) {
++        if(listener<0 || !waiting(listener,session)) return -1;
++        int client=accept4(listener,nullptr,nullptr,SOCK_CLOEXEC);
++        drop(listener);
++        if(client<0) return -1;
++        ucred cred{};
++        socklen_t n=sizeof(cred);
++        char event[2]{};
++        int rc=-1;
++        if(!getsockopt(client,SOL_SOCKET,SO_PEERCRED,&cred,&n) && cred.uid==geteuid() &&
++           waiting(client,session) && recv(client,event,sizeof(event),MSG_TRUNC)==1 &&
++           event[0]=='P' && live(session)) rc=run_child(client,session);
++        close(client);
++        return rc;
++    }
++};
++inline Pick& current() {static Pick one;return one;}
++}
+diff --git a/gui/text.cpp b/gui/text.cpp
+index 5d06c26ddfdf49f7de4df93351733ad2fec891e8..20ca06d505953ad05ac9f8c46538bc74d0e44eae 100755
+--- a/gui/text.cpp
++++ b/gui/text.cpp
+@@ -1,3 +1,5 @@
++#include "pick.hpp"
++extern bool yudi_pick_visible();
+ /*
+         Copyright 2012 to 2020 TeamWin
+         This file is part of TWRP/TeamWin Recovery Project.
+@@ -135,6 +137,33 @@ int GUIText::Render(void)
+ 
+ 	// Multi-line: render each '\n'-separated line stacked by the font height.
+ 	// Single-line text (no '\n') takes the same path with one iteration.
++    if (mText.compare(0,12,"YUDI_SWITCH_")==0) {
++        extern std::string yudi_switch_text(const std::string &);
++        const auto value=yudi_switch_text(mText);
++        gr_textEx_scaleW(mRenderX,mRenderY,value.c_str(),fontResource,maxWidth,mPlacement,scaleWidth);
++        return 0;
++    }
++    if (mText=="YUDI_WIFI_LABEL" || mText=="YUDI_WIFI_DETAIL") {
++        extern std::string yudi_wifi_text(bool);
++        const auto value=yudi_wifi_text(mText=="YUDI_WIFI_DETAIL");
++        gr_textEx_scaleW(mRenderX,mRenderY,value.c_str(),fontResource,maxWidth,mPlacement,scaleWidth);
++        return 0;
++    }
++    if (mText.compare(0,13,"YUDI_PRIVATE_")==0) {
++        auto &p=yudi_pick::current();
++        const bool visible=yudi_pick_visible();
++        mLastValue=visible?"show":"hide";
++        const char *value=!visible ? "" :
++            mText=="YUDI_PRIVATE_CODE" ? p.code :
++            mText=="YUDI_PRIVATE_NAME" ? p.name.c_str() :
++            p.sending ? "发送到 macOS" : "安全收件箱 /data/adb/yudi-macos/file-inbox";
++        gr_textEx_scaleW(mRenderX,mRenderY,value,fontResource,maxWidth,mPlacement,scaleWidth);
++        if (visible) {
++            extern void yudi_combined_painted(const std::string &);
++            yudi_combined_painted(mText);
++        }
++        return 0;
++    }
+ 	int lineY = mRenderY;
+ 	size_t start = 0;
+ 	while (true) {
+@@ -156,6 +185,11 @@ int GUIText::Update(void)
+ 	if (!isConditionTrue())
+ 		return 0;
+ 
++    if (mText.compare(0,12,"YUDI_SWITCH_")==0) { return 0; }
++    if (mText=="YUDI_WIFI_LABEL" || mText=="YUDI_WIFI_DETAIL") { return 0; }
++    if (mText.compare(0,13,"YUDI_PRIVATE_")==0) {
++        return (mLastValue=="show")==yudi_pick_visible() ? 0 : 2;
++    }
+ 	static int updateCounter = 3;
+ 
+ 	// This hack just makes sure we update at least once a minute for things like clock and battery
+diff --git a/gui/theme/common/languages/en.xml b/gui/theme/common/languages/en.xml
+index d798317caaa19571c8bfce0737d1ff0cee5f755b..00e02a917ca7f7b931c9006b0e691c3d389c1d83 100644
+--- a/gui/theme/common/languages/en.xml
++++ b/gui/theme/common/languages/en.xml
+@@ -189,6 +189,57 @@
+ 		<string name="usb_stor_mnt2">Be sure to safely remove your device</string>
+ 		<string name="usb_stor_mnt3">from your computer before unmounting!</string>
+ 		<string name="unmount_btn">Unmount</string>
++		<string name="yudi_native">macOS · Recovery host</string>
++		<string name="yudi_rescue">Unlock data first. Exit to return here.</string>
++		<string name="yudi_first_login">Typing on the login screen</string>
++		<string name="yudi_first_lift">Lift your hand and pen from the screen.</string>
++		<string name="yudi_first_press">Quickly press Volume Up three times.</string>
++		<string name="yudi_first_choose">If offered, select Accessibility Keyboard.</string>
++		<string name="yudi_first_fallback">No response? Connect a USB keyboard.</string>
++		<string name="yudi_first_exit">Both volume keys request shutdown.</string>
++		<string name="yudi_swipe">Swipe to start without Android</string>
++		<string name="yudi_blocked">Unlock user 0 in a fresh, idle recovery session.</string>
++		<string name="yudi_failed">Start failed. Initial checks do not update history.</string>
++		<string name="yudi_restore">macOS · Previous kit</string>
++		<string name="yudi_restore_missing">Unlock data and check the backup.</string>
++		<string name="yudi_restore_from">Current</string>
++		<string name="yudi_restore_to">Previous</string>
++		<string name="yudi_restore_note">Change the default kit only.</string>
++		<string name="yudi_restore_disk">Does not restore disks or images.</string>
++		<string name="yudi_restore_check">Checks compatibility on swipe.</string>
++		<string name="yudi_restore_swipe">Swipe to verify and restore</string>
++		<string name="yudi_result">macOS · Result</string>
++		<string name="yudi_restore_ok">Previous kit selected.</string>
++		<string name="yudi_restore_failed">Restore unconfirmed. Check the kits.</string>
++		<string name="yudi_history_space">Free space on the work volume first.</string>
++		<string name="yudi_history_battery">Battery too low. Connect power.</string>
++		<string name="yudi_status">macOS · Last recorded start</string>
++		<string name="yudi_history_note">Initial checks do not update history.</string>
++		<string name="yudi_readonly">Read only. Back does not reboot.</string>
++		<string name="yudi_history_blocked">Unlock user 0 in idle recovery.</string>
++		<string name="yudi_history_none">No verified start record.</string>
++		<string name="yudi_history_changed">Selected kit has changed.</string>
++		<string name="yudi_history_bad">Cannot verify this record.</string>
++		<string name="yudi_history_failed">Independent start failed.</string>
++		<string name="yudi_history_returned">Session ended normally.</string>
++		<string name="yudi_history_open">No final receipt.</string>
++		<string name="yudi_history_frame">Shared frame and KMS acknowledged.</string>
++		<string name="yudi_history_wait">Last step only. Outcome unknown.</string>
++		<string name="yudi_history_interrupted">The session was interrupted.</string>
++		<string name="yudi_history_unexpected">An unexpected step failed.</string>
++		<string name="yudi_history_hardware">A required device is unavailable.</string>
++		<string name="yudi_history_kit">Check the selected kit and its files.</string>
++		<string name="yudi_history_preflight">Kit or memory preflight failed.</string>
++		<string name="yudi_history_disk">Check work disk and runtime files.</string>
++		<string name="yudi_history_display">Display service not ready or lost.</string>
++		<string name="yudi_history_launch">The guest launcher failed.</string>
++		<string name="yudi_history_halt">Shutdown was not confirmed.</string>
++		<string name="yudi_history_cleanup">Could not release all resources.</string>
++		<string name="yudi_history_incomplete">No complete session receipt.</string>
++		<string name="yudi_probe">Reboot to Android to check macOS</string>
++		<string name="yudi_desktop">macOS · Start once</string>
++		<string name="yudi_unlock">After reboot, unlock Android user 0.</string>
++		<string name="yudi_unavailable">Check data unlock, boot module and active kit.</string>
+ 		<string name="rb_system_btn">System</string>
+ 		<string name="rb_poweroff_btn">Power Off</string>
+ 		<string name="rb_recovery_btn">Recovery</string>
+diff --git a/gui/theme/extra-languages/languages/zh_CN.xml b/gui/theme/extra-languages/languages/zh_CN.xml
+index 16d106691765268ff8f21ee599715766dea79159..ed1d014a890ac0e0dc8845ccc1760d770c22796b 100644
+--- a/gui/theme/extra-languages/languages/zh_CN.xml
++++ b/gui/theme/extra-languages/languages/zh_CN.xml
+@@ -221,6 +221,57 @@
+         <string name="usb_stor_mnt2">在安全地移除你的设备之前</string>
+         <string name="usb_stor_mnt3">请务必将其从计算机中弹出！</string>
+         <string name="unmount_btn">取消挂载</string>
++        <string name="yudi_native">macOS · 独立启动</string>
++        <string name="yudi_rescue">请先解锁数据。退出后返回橙狐。</string>
++        <string name="yudi_first_login">在 macOS 登录窗口输入</string>
++        <string name="yudi_first_lift">先松开屏幕、触控笔和键盘。</string>
++        <string name="yudi_first_press">连续短按三次机身音量加。</string>
++        <string name="yudi_first_choose">若弹出面板，选“无障碍键盘”。</string>
++        <string name="yudi_first_fallback">若无响应，请连接 USB 键盘。</string>
++        <string name="yudi_first_exit">同时按两个音量键会请求关机。</string>
++        <string name="yudi_swipe">滑动启动，不进入 Android</string>
++        <string name="yudi_blocked">请在空闲的手动恢复会话中解锁主用户。</string>
++        <string name="yudi_failed">独立启动失败。初检未通过不会更新记录。</string>
++        <string name="yudi_restore">macOS · 恢复上一启动项</string>
++        <string name="yudi_restore_missing">请解锁数据并确认有上次选择记录。</string>
++        <string name="yudi_restore_from">当前版本</string>
++        <string name="yudi_restore_to">上次版本</string>
++        <string name="yudi_restore_note">只更改默认启动项，不重启。</string>
++        <string name="yudi_restore_disk">不还原磁盘、系统文件或镜像。</string>
++        <string name="yudi_restore_check">滑动后将检查配套，失败请核对记录。</string>
++        <string name="yudi_restore_swipe">滑动验证并恢复启动项</string>
++        <string name="yudi_result">macOS · 操作结果</string>
++        <string name="yudi_restore_ok">已恢复上一次的默认启动项。</string>
++        <string name="yudi_restore_failed">未确认恢复成功，请核对配套和记录。</string>
++        <string name="yudi_history_space">工作盘所在分区空间不足，请先腾出空间。</string>
++        <string name="yudi_history_battery">电量过低，请先连接充电器。</string>
++        <string name="yudi_status">macOS · 上次独立启动记录</string>
++        <string name="yudi_history_note">初检未通过不会更新本页。</string>
++        <string name="yudi_readonly">本页只读，返回不会重启。</string>
++        <string name="yudi_history_blocked">请先解锁主用户并等橙狐空闲。</string>
++        <string name="yudi_history_none">没有可核实的独立启动记录。</string>
++        <string name="yudi_history_changed">当前选择与上次记录不符。</string>
++        <string name="yudi_history_bad">无法核实记录或当前选择。</string>
++        <string name="yudi_history_failed">上次独立启动未完成。</string>
++        <string name="yudi_history_returned">上次会话已正常结束。</string>
++        <string name="yudi_history_open">上次会话没有结束回执。</string>
++        <string name="yudi_history_frame">已收到共享帧和上屏回执。</string>
++        <string name="yudi_history_wait">仅保留最后阶段，结果未知。</string>
++        <string name="yudi_history_interrupted">会话被中断。</string>
++        <string name="yudi_history_unexpected">会话在当前阶段意外退出。</string>
++        <string name="yudi_history_hardware">所需设备或恢复组件不可用。</string>
++        <string name="yudi_history_kit">请检查当前安装包和配套文件。</string>
++        <string name="yudi_history_preflight">安装包或内存预检未通过。</string>
++        <string name="yudi_history_disk">请检查工作盘及运行目录。</string>
++        <string name="yudi_history_display">显示程序未就绪或已退出。</string>
++        <string name="yudi_history_launch">访客启动器执行失败。</string>
++        <string name="yudi_history_halt">未确认访客已正常停机。</string>
++        <string name="yudi_history_cleanup">会话资源未完全释放。</string>
++        <string name="yudi_history_incomplete">缺少完整的会话回执。</string>
++        <string name="yudi_probe">重启到 Android 后检查 macOS</string>
++        <string name="yudi_desktop">macOS · 启动一次</string>
++        <string name="yudi_unlock">重启后请解锁 Android 主用户。</string>
++        <string name="yudi_unavailable">请检查数据解锁、启动模块和当前安装包。</string>
+         <string name="rb_system_btn">系统</string>
+         <string name="rb_poweroff_btn">关机</string>
+         <string name="rb_recovery_btn">Recovery</string>
+diff --git a/gui/theme/portrait_hdpi/pages/reboot.xml b/gui/theme/portrait_hdpi/pages/reboot.xml
+index 95c1fd230773c47d5c88934f0441d18ab9188953..1bc4f8f901678fd1a9c15ea93f911a51bac3bb5f 100644
+--- a/gui/theme/portrait_hdpi/pages/reboot.xml
++++ b/gui/theme/portrait_hdpi/pages/reboot.xml
+@@ -45,6 +45,76 @@
+ 					<action function="set">tw_action_param=edl</action>
+ 					<action function="page">rebootcheckoverlay</action>
+ 				</listitem>
++				<listitem name="{@yudi_native}">
++					<condition var1="tw_yudi_automated" op="!=" var2="1"/>
++					<condition var1="tw_back" op="!=" var2="fastboot"/>
++					<icon res="android"/>
++					<action function="overlay"/>
++					<action function="page">yudi_native</action>
++				</listitem>
++                <listitem name="macOS · 选择本次 Wi-Fi">
++                    <condition var1="tw_yudi_automated" op="!=" var2="1"/>
++                    <condition var1="tw_back" op="!=" var2="fastboot"/>
++                    <icon res="android"/>
++                    <action function="overlay"/>
++                    <action function="yudiHost">wifi_scan</action>
++                </listitem>
++                <listitem name="macOS · 依次批准两个 Wi-Fi">
++                    <condition var1="tw_yudi_automated" op="!=" var2="1"/>
++                    <condition var1="tw_back" op="!=" var2="fastboot"/>
++                    <icon res="android"/>
++                    <action function="overlay"/>
++                    <action function="yudiHost">switch_scan</action>
++                </listitem>
++                <listitem name="macOS · 首次领取访达助手">
++                    <condition var1="tw_yudi_automated" op="!=" var2="1"/>
++                    <condition var1="tw_back" op="!=" var2="fastboot"/>
++                    <icon res="android"/>
++                    <action function="overlay"/>
++                    <action function="yudiHost">onboard</action>
++                </listitem>
++                <listitem name="macOS · 发送一份文档">
++                    <condition var1="tw_yudi_automated" op="!=" var2="1"/>
++                    <condition var1="tw_back" op="!=" var2="fastboot"/>
++                    <icon res="android"/>
++                    <action function="overlay"/>
++                    <action function="yudiHost">select</action>
++                </listitem>
++                <listitem name="macOS · 接收一份文档">
++                    <condition var1="tw_yudi_automated" op="!=" var2="1"/>
++                    <condition var1="tw_back" op="!=" var2="fastboot"/>
++                    <icon res="android"/>
++                    <action function="overlay"/>
++                    <action function="yudiHost">inbox</action>
++                </listitem>
++				<listitem name="{@yudi_status}">
++					<condition var1="tw_yudi_automated" op="!=" var2="1"/>
++					<condition var1="tw_back" op="!=" var2="fastboot"/>
++					<icon res="android"/>
++					<action function="overlay"/>
++					<action function="page">yudi_status</action>
++				</listitem>
++				<listitem name="{@yudi_restore}">
++					<condition var1="tw_yudi_automated" op="!=" var2="1"/>
++					<condition var1="tw_back" op="!=" var2="fastboot"/>
++					<icon res="android"/>
++					<action function="overlay"/>
++					<action function="page">yudi_restore</action>
++				</listitem>
++				<listitem name="{@yudi_probe}">
++					<condition var1="tw_reboot_system" var2="1"/>
++					<condition var1="tw_back" op="!=" var2="fastboot"/>
++					<icon res="android"/>
++					<action function="overlay"/>
++					<action function="page">yudi_probe</action>
++				</listitem>
++				<listitem name="{@yudi_desktop}">
++					<condition var1="tw_reboot_system" var2="1"/>
++					<condition var1="tw_back" op="!=" var2="fastboot"/>
++					<icon res="android"/>
++					<action function="overlay"/>
++					<action function="page">yudi_desktop</action>
++				</listitem>
+ 			</listbox>
+ 
+ 		
+@@ -219,5 +289,554 @@
+ 				<action function="page">action_page</action>
+ 			</action>
+ 		</page>
++
++		<page name="yudi_native">
++			<template name="base_ex"/>
++			<text style="text_ab_title">
++				<placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++				<text>{@yudi_native}</text>
++			</text>
++			<text style="text_ab_subtitle">
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_rescue}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row3_1_y%"/>
++				<text>{@yudi_first_login}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row3_2_y%"/>
++				<text>{@yudi_first_lift}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row3_3_y%"/>
++				<text>{@yudi_first_press}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row4_1_y%"/>
++				<text>{@yudi_first_choose}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row4_2_y%"/>
++				<text>{@yudi_first_fallback}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row5_1_y%"/>
++				<text>{@yudi_first_exit}</text>
++			</text>
++			<text style="caption">
++				<placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++				<text>{@yudi_swipe}</text>
++			</text>
++			<slider style="slider_action">
++				<placement x="%center_x%" y="%slider_y%" placement="5"/>
++				<action function="yudiHost">start</action>
++			</slider>
++			<template name="gestures"/>
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++			<action>
++				<touch key="back"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
++        <page name="yudi_switch_review">
++            <template name="base_ex"/>
++            <text style="text_ab_title">
++                <placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++                <text>按顺序批准两个开放热点</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row2_1_y%"/>
++                <text>YUDI_SWITCH_FIRST</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row2_2_y%"/>
++                <text>YUDI_SWITCH_ADDRESS</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_1_y%"/>
++                <text>YUDI_WIFI_LABEL</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_2_y%"/>
++                <text>YUDI_WIFI_DETAIL</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_1_y%"/>
++                <text>同名请核对地址。60 秒内选完，返回全部取消。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_2_y%"/>
++                <text>开放网络未加密。5 分钟内在桌面依次确认。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_1_y%"/>
++                <text>‹ 上一个热点</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row5_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">switch_previous</action>
++            </button>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row6_1_y%"/>
++                <text>下一个热点 ›</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row6_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">switch_next</action>
++            </button>
++            <text style="caption">
++                <placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++                <text>YUDI_SWITCH_DECISION</text>
++            </text>
++            <slider style="slider_action">
++                <placement x="%center_x%" y="%slider_y%" placement="5"/>
++                <action function="yudiHost">switch_confirm</action>
++            </slider>
++            <template name="gestures"/>
++            <action><touch key="back"/><action function="page">main</action></action>
++            <action><touch key="home"/><action function="page">main</action></action>
++        </page>
++        <page name="yudi_wifi_review">
++            <template name="base_ex"/>
++            <text style="text_ab_title">
++                <placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++                <text>本次启动允许连接一个开放热点</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_1_y%"/>
++                <text>YUDI_WIFI_LABEL</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_2_y%"/>
++                <text>YUDI_WIFI_DETAIL</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_1_y%"/>
++                <text>核对名称和 BSSID，60 秒内确认。返回取消。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_2_y%"/>
++                <text>开放网络未加密。进入 macOS 后手动选同一热点。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_1_y%"/>
++                <text>‹ 上一个热点</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row5_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">wifi_previous</action>
++            </button>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row6_1_y%"/>
++                <text>下一个热点 ›</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row6_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">wifi_next</action>
++            </button>
++            <text style="caption">
++                <placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++                <text>滑动以批准当前热点并启动 macOS</text>
++            </text>
++            <slider style="slider_action">
++                <placement x="%center_x%" y="%slider_y%" placement="5"/>
++                <action function="yudiHost">wifi_accept</action>
++            </slider>
++            <template name="gestures"/>
++            <action><touch key="back"/><action function="page">main</action></action>
++            <action><touch key="home"/><action function="page">main</action></action>
++        </page>
++        <page name="yudi_pick_select">
++            <template name="base_ex"/>
++            <text style="text_ab_title">
++                <placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++                <text>选择 Download 中的一份文档</text>
++            </text>
++            <fileselector style="fileselector_s">
++                <placement x="0" y="%search_files_y%" w="%fileselector_width%" h="%search_files_h%"/>
++                <sort name="tw_gui_sort_order"/>
++                <icon folder="folder_icon_small" file="file_icon_small"/>
++                <filter folders="0" files="1" nav="0" hidden="1"/>
++                <path name="tw_yudi_download" default="/data/media/0/Download"/>
++                <data name="tw_yudi_single_file"/>
++            </fileselector>
++            <template name="gestures"/>
++            <action><touch key="back"/><action function="page">main</action></action>
++            <action><touch key="home"/><action function="page">main</action></action>
++        </page>
++        <page name="yudi_combined_review">
++            <template name="base_ex"/>
++            <text style="text_ab_title">
++                <placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++                <text>本次启动 · 一份文件和一个热点</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_1_y%"/>
++                <text>YUDI_PRIVATE_OPERATION</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_2_y%"/>
++                <text>YUDI_PRIVATE_NAME</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_1_y%"/>
++                <text>记住本次文件授权码。返回会取消两项。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_2_y%"/>
++                <text>YUDI_PRIVATE_CODE</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_1_y%"/>
++                <text>YUDI_WIFI_LABEL</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_2_y%"/>
++                <text>YUDI_WIFI_DETAIL</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row6_1_y%"/>
++                <text>‹ 上一个开放热点</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row6_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">combined_previous</action>
++            </button>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row7_1_y%"/>
++                <text>下一个开放热点 ›</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row7_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">combined_next</action>
++            </button>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row8_1_y%"/>
++                <text>60 秒内核对。进入 macOS 后手动选同一热点。</text>
++            </text>
++            <text style="caption">
++                <placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++                <text>滑动同时授权两项并启动 macOS</text>
++            </text>
++            <slider style="slider_action">
++                <placement x="%center_x%" y="%slider_y%" placement="5"/>
++                <action function="yudiHost">combined_accept</action>
++            </slider>
++            <template name="gestures"/>
++            <action><touch key="back"/><action function="page">main</action></action>
++            <action><touch key="home"/><action function="page">main</action></action>
++        </page>
++        <page name="yudi_onboard_review">
++            <template name="base_ex"/>
++            <text style="text_ab_title">
++                <placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++                <text>首次领取访达助手</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_1_y%"/>
++                <text>仅下载以下内置文件，不授权 Wi-Fi</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_2_y%"/>
++                <text>YUDI_PRIVATE_NAME</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_1_y%"/>
++                <text>记下本次密码，返回可取消。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_2_y%"/>
++                <text>YUDI_PRIVATE_CODE</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_1_y%"/>
++                <text>15 分钟内打开终端，输入以下命令</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_2_y%"/>
++                <text>两行间加空格，出现密码提示再输入密码</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row6_1_y%"/>
++                <text>curl -q --noproxy '*' -fu yudi -OJ</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row6_2_y%"/>
++                <text>http://192.168.77.4:8080/get</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row7_1_y%"/>
++                <text>保存到当前目录，同名文件不会覆盖。</text>
++            </text>
++            <text style="caption">
++                <placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++                <text>滑动领取一次并启动 macOS</text>
++            </text>
++            <slider style="slider_action">
++                <placement x="%center_x%" y="%slider_y%" placement="5"/>
++                <action function="yudiHost">onboard_accept</action>
++            </slider>
++            <template name="gestures"/>
++            <action><touch key="back"/><action function="page">main</action></action>
++            <action><touch key="home"/><action function="page">main</action></action>
++        </page>
++        <page name="yudi_pick_review">
++            <template name="base_ex"/>
++            <text style="text_ab_title">
++                <placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++                <text>确认本次文件交换</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_1_y%"/>
++                <text>YUDI_PRIVATE_OPERATION</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row3_2_y%"/>
++                <text>YUDI_PRIVATE_NAME</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_1_y%"/>
++                <text>记住下方授权码。返回可取消。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row4_2_y%"/>
++                <text>YUDI_PRIVATE_CODE</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_1_y%"/>
++                <text>进入桌面后打开 Exchange.command</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row5_2_y%"/>
++                <text>15 分钟内连接，传输限时 90 秒。</text>
++            </text>
++            <text style="caption">
++                <placement x="%col1_x%" y="%row7_1_y%"/>
++                <text>同时选择一个开放 Wi-Fi ›</text>
++            </text>
++            <button style="menu_btn">
++                <placement x="%gl_text_x%" y="%row7_1_y%" w="%input_w%" h="%mb_h_hide%"/>
++                <action function="yudiHost">combined_scan</action>
++            </button>
++            <text style="caption">
++                <placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++                <text>滑动仅授权本次文件交换并启动 macOS</text>
++            </text>
++            <slider style="slider_action">
++                <placement x="%center_x%" y="%slider_y%" placement="5"/>
++                <action function="yudiHost">pick</action>
++            </slider>
++            <template name="gestures"/>
++            <action><touch key="back"/><action function="page">main</action></action>
++            <action><touch key="home"/><action function="page">main</action></action>
++        </page>
++		<page name="yudi_status">
++			<template name="base_ex"/>
++			<action>
++				<action function="yudiStatus">read</action>
++			</action>
++			<text style="text_ab_title">
++				<placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++				<text>{@yudi_status}</text>
++			</text>
++			<text style="text_ab_subtitle">
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>%tw_yudi_summary%</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row3_1_y%"/>
++				<text>%tw_yudi_detail%</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row4_1_y%"/>
++				<text>%tw_yudi_code%</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row5_1_y%"/>
++				<text>{@yudi_history_note}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row6_1_y%"/>
++				<text>{@yudi_readonly}</text>
++			</text>
++			<template name="gestures"/>
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++			<action>
++				<touch key="back"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
++		<page name="yudi_restore">
++			<template name="base_ex"/>
++			<action>
++				<action function="yudiRestore">preview</action>
++			</action>
++			<text style="text_ab_title">
++				<placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++				<text>{@yudi_restore}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="0"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_restore_missing}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_restore_from} %tw_yudi_from%</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%col1_x%" y="%row3_1_y%"/>
++				<text>{@yudi_restore_to} %tw_yudi_to%</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%col1_x%" y="%row4_1_y%"/>
++				<text>{@yudi_restore_note}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%col1_x%" y="%row5_1_y%"/>
++				<text>{@yudi_restore_disk}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%col1_x%" y="%row6_1_y%"/>
++				<text>{@yudi_restore_check}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%col1_x%" y="%slider_text_y%"/>
++				<text>{@yudi_restore_swipe}</text>
++			</text>
++			<slider style="slider_action">
++				<condition var1="tw_yudi_can_restore" var2="1"/>
++				<placement x="%center_x%" y="%slider_y%" placement="5"/>
++				<action function="yudiRestore">apply</action>
++			</slider>
++			<template name="gestures"/>
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++			<action>
++				<touch key="back"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
++		<page name="yudi_result">
++			<template name="base_ex"/>
++			<text style="text_ab_title">
++				<placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++				<text>{@yudi_result}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_result" var2="restore"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_restore_ok}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_result" var2="refused"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_restore_failed}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_result" var2="72"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_history_space}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_result" var2="73"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_history_battery}</text>
++			</text>
++			<text style="caption">
++				<condition var1="tw_yudi_result" var2="74"/>
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_history_disk}</text>
++			</text>
++			<text style="caption">
++				<placement x="%col1_x%" y="%row4_1_y%"/>
++				<text>{@yudi_readonly}</text>
++			</text>
++			<template name="gestures"/>
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++			<action>
++				<touch key="back"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
++		<page name="yudi_probe">
++			<template name="base_ex"/>
++			<text style="text_ab_title">
++				<placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++				<text>{@yudi_probe}</text>
++			</text>
++			<text style="text_ab_subtitle">
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_unlock}</text>
++			</text>
++			<text style="caption">
++				<placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++				<text>{@swipe_reboot}</text>
++			</text>
++			<slider style="slider_action">
++				<placement x="%center_x%" y="%slider_y%" placement="5"/>
++				<action function="reboot">yudi-probe</action>
++			</slider>
++			<template name="gestures"/>
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++			<action>
++				<touch key="back"/>
++				<action function="page">main</action>
++			</action>
++		</page>
++
++		<page name="yudi_desktop">
++			<template name="base_ex"/>
++			<text style="text_ab_title">
++				<placement x="%col1_x%" y="%row1_2_y%" placement="2"/>
++				<text>{@yudi_desktop}</text>
++			</text>
++			<text style="text_ab_subtitle">
++				<placement x="%col1_x%" y="%row2_1a_y%"/>
++				<text>{@yudi_unlock}</text>
++			</text>
++			<text style="caption">
++				<placement x="%center_x%" y="%slider_text_y%" placement="5"/>
++				<text>{@swipe_reboot}</text>
++			</text>
++			<slider style="slider_action">
++				<placement x="%center_x%" y="%slider_y%" placement="5"/>
++				<action function="reboot">yudi-desktop</action>
++			</slider>
++			<template name="gestures"/>
++			<action>
++				<touch key="home"/>
++				<action function="page">main</action>
++			</action>
++			<action>
++				<touch key="back"/>
++				<action function="page">main</action>
++			</action>
++		</page>
+ 	</pages>
+ </recovery>
+diff --git a/gui/yudi-approve.hpp b/gui/yudi-approve.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..dedafcfba338d997c1b16088c06a509baf5a8bde
+--- /dev/null
++++ b/gui/yudi-approve.hpp
+@@ -0,0 +1,349 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// One explicit choice. The ordinary boot path never scans or writes a permit.
++#pragma once
++#include <cerrno>
++#include <cstdio>
++#include <cstdint>
++#include <cstring>
++#include <ctime>
++#include <fcntl.h>
++#include <poll.h>
++#include <signal.h>
++#include <string>
++#include <sys/file.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <vector>
++
++namespace yudi_approve {
++using std::string;
++struct Offer { string bssid, name; };
++struct Source {
++    string boot, index, mac, station, selection;
++    bool operator==(const Source& v) const {
++        return boot==v.boot && index==v.index && mac==v.mac &&
++               station==v.station && selection==v.selection;
++    }
++};
++struct Fd {
++    int fd;
++    explicit Fd(int n):fd(n) {}
++    ~Fd(){ if (fd>=0) close(fd); }
++    Fd(const Fd&)=delete;
++    Fd& operator=(const Fd&)=delete;
++};
++inline bool hex(const string& s) {
++    return !s.empty() && !(s.size()%2) && s.find_first_not_of("0123456789abcdef")==string::npos;
++}
++inline bool mac(const string& s) {
++    return s.size()==12 && hex(s) && s!="000000000000" && std::strchr("02468ace",s[1]);
++}
++inline bool number(const string& s) {
++    return !s.empty() && s.size()<=10 && s[0]!='0' && s.find_first_not_of("0123456789")==string::npos;
++}
++inline bool offers(const string& bytes, std::vector<Offer>& rows) {
++    rows.clear();
++    size_t pos=0;
++    while (pos<bytes.size()) {
++        size_t end=bytes.find('\n',pos);
++        if (end==string::npos || end-pos<15 || end-pos>77 || rows.size()>=128 ||
++            bytes[pos+12]!=' ') return false;
++        Offer v{bytes.substr(pos,12),bytes.substr(pos+13,end-pos-13)};
++        if (!mac(v.bssid) || !hex(v.name)) return false;
++        for(const auto& r:rows) if(r.bssid==v.bssid) return false;
++        rows.push_back(v);
++        pos=end+1;
++    }
++    return !rows.empty();
++}
++inline string printable(const string& s) {
++    // Never pass control characters, invisible formatting, or OrangeFox
++    // variable expansion through an attacker-controlled SSID.
++    string bytes,result;
++    for(size_t i=0;i<s.size();i+=2) {
++        auto val=[](char c){ return c<='9'?c-'0':c-'a'+10; };
++        bytes+=static_cast<char>(val(s[i])*16+val(s[i+1]));
++    }
++    for(size_t i=0;i<bytes.size();) {
++        unsigned char c=bytes[i];
++        if (c>=33 && c<=126 && !std::strchr("%$@{}\\<>",c))
++            result+=bytes[i++];
++        else if (c==' ' && i && i+1<bytes.size()) result+=bytes[i++];
++        else if (c>=0xe3 && c<=0xe9 && i+2<bytes.size() &&
++                 (bytes[i+1]&192)==128 && (bytes[i+2]&192)==128 &&
++                 (c>0xe3 || (bytes[i+1]&255)>=0x90)) {
++            result+=bytes.substr(i,3);
++            i+=3;
++        } else {
++            result+="\\x"+s.substr(i*2,2);
++            ++i;
++        }
++    }
++    return result;
++}
++inline long long clock_ms(){
++#ifdef YUDI_APPROVE_TEST
++    return fake_ms;
++#else
++    timespec ts{};
++    if(clock_gettime(CLOCK_BOOTTIME,&ts)) return -1;
++    return static_cast<long long>(ts.tv_sec)*1000 + ts.tv_nsec/1000000;
++#endif
++}
++inline string line(const string& p) {
++    Fd f(open(p.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK));
++    struct stat st{};
++    if (f.fd<0 || fstat(f.fd,&st) || !S_ISREG(st.st_mode)) return {};
++    char buf[2048];
++    ssize_t n=read(f.fd,buf,sizeof buf);
++    if(n<=0 || n==static_cast<ssize_t>(sizeof buf) || memchr(buf,0,n)) return {};
++    if(buf[n-1]=='\n') --n;
++    return string(buf,n);
++}
++#ifndef YUDI_APPROVE_TEST
++static constexpr const char *state="/tmp/yudi-wifi";
++static constexpr const char *base="/data/adb/yudi-macos";
++#else
++static constexpr const char *state="state";
++static constexpr const char *base="runtime";
++#endif
++inline bool directory(int fd) {
++    struct stat st{};
++    return fd>=0 && !fstat(fd,&st) && S_ISDIR(st.st_mode) && st.st_uid==geteuid() &&
++           st.st_gid==getegid() && (st.st_mode&07777)==0700;
++}
++inline string selected() {
++    string s=line(string(base)+"/active.conf");
++    if(s.size()!=110 || s.compare(0,13,"revision=kit-") ||
++       s.compare(29,17,"\nlauncher_sha256=")) return {};
++    auto d=s.substr(46);
++    return d.size()==64 && hex(d) && d.substr(0,16)==s.substr(13,16) ? d : string();
++}
++#ifndef YUDI_APPROVE_TEST
++inline bool identify(Source& owner) {
++    if(geteuid() || getegid() || access("/sys/module/xnu",F_OK)==0) return false;
++    owner.boot=line("/proc/sys/kernel/random/boot_id");
++    owner.index=line("/sys/class/net/wlan0/ifindex");
++    auto addr=line("/sys/class/net/wlan0/address");
++    auto pid=line("/tmp/yudi-wifi/wpa.pid");
++    if(!number(pid) || !number(owner.index) || addr.size()!=17 ||
++       owner.boot.size()!=36 || owner.boot.find_first_not_of("0123456789abcdef-")!=string::npos) return false;
++    owner.mac.clear();
++    for(size_t i=0;i<17;++i) {
++        if(i%3!=2) owner.mac+=addr[i];
++        else if(addr[i]!=':') return false;
++    }
++    const auto stat=line("/proc/"+pid+"/stat");
++    auto field=stat.rfind(") ");
++    if(field==string::npos || stat.size()<=field+2 || stat[field+2]=='Z') return false;
++    field+=2;
++    for(int f=3;f<22;++f){
++        field=stat.find(' ',field);
++        if(field==string::npos) return false;
++        ++field;
++    }
++    auto born=stat.substr(field,stat.find(' ',field)-field);
++    owner.station=pid+" "+born;
++    owner.selection=selected();
++    if(!mac(owner.mac) || !number(born) || owner.selection.empty()) return false;
++    char run[256];
++    ssize_t len=readlink("/tmp/yudi-wifi/run",run,sizeof run);
++    string actual=string(base)+"/releases/kit-"+owner.selection.substr(0,16)+"/rec-wifi";
++    return len>0 && string(run,len)==actual;
++}
++// A checked, foreground scan. The shell and scanner inherit no UI handles.
++// WPA redirects its own descriptors. Never copy rows to REC logs or argv.
++inline bool scan_once(const string& id,string& data) {
++    const string script=string(base)+"/releases/kit-"+id.substr(0,16)+"/rec-wifi/auto.sh";
++    int fds[2];
++    if(pipe2(fds,O_CLOEXEC)) return false;
++    Fd reader(fds[0]),writer(fds[1]);
++    pid_t child=fork();
++    if(!child) {
++        int sink=open("/dev/null",O_RDWR);
++        if(setsid()<0 || sink<0 || dup2(sink,0)<0 || dup2(sink,2)<0 || dup2(writer.fd,1)<0) _exit(125);
++        for(int i=3;i<1024;++i) close(i);
++        execl("/system/bin/sh","sh","-ec",
++              "sh /system/bin/yudi-recovery.sh check >/dev/null && exec sh \"$1\" offers",
++              "scan",script.c_str(),static_cast<char *>(nullptr));
++        _exit(126);
++    }
++    if(child<0) return false;
++    close(writer.fd);
++    writer.fd=-1;
++    const auto start=clock_ms();
++    bool eof=false;
++    for(;;) {
++        const auto now=clock_ms();
++        if(start<0 || now<start || now-start>=90000 || data.size()>128*78) break;
++        int status=0;
++        if(eof) {
++            pid_t done=waitpid(child,&status,WNOHANG);
++            if(done==child) return WIFEXITED(status) && WEXITSTATUS(status)==0;
++            if(done<0 && errno!=EINTR) return false;
++            usleep(10000);
++            continue;
++        }
++        pollfd p{reader.fd,POLLIN,0};
++        int ready=poll(&p,1,200);
++        if(!ready || (ready<0 && errno==EINTR)) continue;
++        if(ready<0 || (p.revents&(POLLERR|POLLNVAL))) break;
++        char chunk[2048];
++        ssize_t n=read(reader.fd,chunk,sizeof chunk);
++        if(n<0 && errno==EINTR) continue;
++        if(n<0) break;
++        if(!n) eof=true;
++        else data.append(chunk,n);
++    }
++    // Only this unreaped child and its private session can be targets.
++    if(waitpid(child,nullptr,WNOHANG)!=0) return false;
++    if(getpgid(child)==child) kill(-child,SIGKILL);
++    else kill(child,SIGKILL);
++    while(waitpid(child,nullptr,0)<0 && errno==EINTR) {}
++    return false;
++}
++#else
++bool identify(Source&);
++bool scan_once(const string&,string&);
++#endif
++struct Choice {
++    bool committed=false;
++    bool scan() {
++        clear();
++        Fd root(open(base,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_DIRECTORY));
++        if(!directory(root.fd)) return false;
++        Fd lock(openat(root.fd,".select.lock",O_RDWR|O_CLOEXEC|O_CREAT|O_NOFOLLOW|O_NONBLOCK,0600));
++        if(lock.fd<0 || flock(lock.fd,LOCK_SH|LOCK_NB)) return false;
++        auto id=selected();
++        string data;
++        if(id.empty() || !scan_once(id,data) || !identify(source) || source.selection!=id ||
++           !offers(data,rows)) {
++            clear();
++            return false;
++        }
++        scanned=clock_ms();
++        return scanned>0;
++    }
++    string label() const {
++        return valid() ? printable(rows[index].name) : string();
++    }
++    string detail() const {
++        if(!valid()) return {};
++        const auto& b=rows[index].bssid;
++        string r=std::to_string(index+1)+"/"+std::to_string(rows.size())+"  ";
++        for(size_t n=0;n<b.size();n+=2) {
++            if(n) r+=':';
++            r+=b.substr(n,2);
++        }
++        return r;
++    }
++    bool next(){ return step(1); }
++    bool previous(){ return step(-1); }
++    // A and B must be two independent, explicitly confirmed rows of the
++    // same scan. Approval starts at A. Neither selection nor commit arms it.
++    bool hasPair() const { return valid() && rows.size()>1; }
++    bool confirmFirst() {
++        if(pair || !confirm()) return false;
++        pair=true;
++        first=index;
++        committed=false;
++        return true;
++    }
++    bool confirmSecond() {
++        Source current;
++        if(!pair || !valid() || !identify(current) || !(current==source) ||
++           first>=rows.size() || rows[first].bssid==rows[index].bssid ||
++           source.mac==rows[first].bssid || source.mac==rows[index].bssid) {
++            clear();
++            return false;
++        }
++        committed=true;
++        return true;
++    }
++    bool confirm() {
++        if(pair) return false;
++        Source current;
++        if(!valid() || !identify(current) || !(current==source)) {
++            clear();
++            return false;
++        }
++        issued=clock_ms()/1000;
++        committed=issued>0;
++        return committed;
++    }
++    bool arm(){
++        Source current;
++        auto now=clock_ms()/1000;
++        if(!committed || held>=0 || now<issued || now>=issued+300 ||
++           !identify(current) || !(current==source)) return false;
++        committed=false;
++        const auto& item=rows[pair?first:index];
++        string row=(pair?"YWA2 ":"YWA1 ")+source.boot+" "+std::to_string(issued)+" "+
++            std::to_string(issued+300)+" "+source.index+" "+source.mac+" "+
++            item.bssid+" "+item.name;
++        if(pair) row+=" "+rows[index].bssid+" "+rows[index].name;
++        row+="\n";
++        // The temporary file and its lock belong only to this live handoff.
++        // A crash closes the fd and makes the old ticket unusable.
++        Fd dir(open(state,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC));
++        if(!directory(dir.fd)) return false;
++        const string tmp=".offer-"+std::to_string(getpid());
++        Fd f(openat(dir.fd,tmp.c_str(),O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600));
++        if(f.fd<0) return false;
++        struct stat st{};
++        if(flock(f.fd,LOCK_EX|LOCK_NB) || fchmod(f.fd,0600) ||
++           fstat(f.fd,&st) || st.st_uid!=geteuid() || st.st_gid!=getegid() ||
++           write(f.fd,row.data(),row.size())!=static_cast<ssize_t>(row.size()) ||
++           syscall(SYS_renameat2,dir.fd,tmp.c_str(),dir.fd,"allow-once",1 /* RENAME_NOREPLACE */)) {
++            unlinkat(dir.fd,tmp.c_str(),0);
++            return false;
++        }
++        held=f.fd;
++        f.fd=-1;
++        rows.clear();
++        scanned=0;
++        source={};
++        return true;
++    }
++    void clear(){
++        if(held>=0) {
++            Fd dir(open(state,O_DIRECTORY|O_RDONLY|O_NOFOLLOW|O_CLOEXEC));
++            struct stat a{},b{};
++            if(directory(dir.fd) && !fstat(held,&a) &&
++               !fstatat(dir.fd,"allow-once",&b,AT_SYMLINK_NOFOLLOW) &&
++               a.st_dev==b.st_dev && a.st_ino==b.st_ino)
++                unlinkat(dir.fd,"allow-once",0);
++            close(held);
++            held=-1;
++        }
++        rows.clear();
++        index=first=0;
++        pair=false;
++        source={};
++        scanned=issued=0;
++        committed=false;
++    }
++private:
++    Source source{};
++    std::vector<Offer> rows;
++    size_t index=0,first=0;
++    bool pair=false;
++    long long scanned=0,issued=0;
++    int held=-1;
++    bool valid() const {
++        auto t=clock_ms();
++        return !committed && index<rows.size() && scanned>0 && t>=scanned && t-scanned<60000;
++    }
++    bool step(int d) {
++        if(!valid()) return false;
++        index=(index+rows.size()+d)%rows.size();
++        return true;
++    }
++};
++inline Choice& current(){
++    static Choice selection;
++    return selection;
++}
++} // namespace yudi_approve
+diff --git a/gui/yudi-once.hpp b/gui/yudi-once.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..45793652760ac03d2a3c4da57b389c38078cedca
+--- /dev/null
++++ b/gui/yudi-once.hpp
+@@ -0,0 +1,295 @@
++#include "pick.hpp"
++// SPDX-License-Identifier: GPL-3.0-or-later
++// OrangeFox only. No mount, decryption, shell or boot partition operations.
++#pragma once
++#include <cerrno>
++#include <cstdio>
++#include <ctime>
++#include <fcntl.h>
++#include <string>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <signal.h>
++#include <sys/wait.h>
++
++namespace yudi {
++struct File {
++    int fd;
++    explicit File(int n) : fd(n) {}
++    File(const File&) = delete;
++    File& operator=(const File&) = delete;
++    ~File() { if (fd >= 0) close(fd); }
++    bool valid(mode_t mode) const {
++        struct stat st {};
++        return fd >= 0 && fstat(fd, &st) == 0 && st.st_uid == geteuid() &&
++               (st.st_mode & (S_IFMT | 07777)) == mode &&
++               (S_ISDIR(st.st_mode) || st.st_nlink == 1);
++    }
++    bool absent(const char *name) const {
++        struct stat st {};
++        return fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == -1 && errno == ENOENT;
++    }
++};
++
++inline bool active_digest(const std::string& data, std::string& sha) {
++    const std::string prefix = "revision=kit-";
++    const std::string key = "\nlauncher_sha256=";
++    if (data.size() != prefix.size() + 16 + key.size() + 64 + 1) return false;
++    sha = data.substr(data.size() - 65, 64);
++    if (sha.find_first_not_of("0123456789abcdef") != std::string::npos ||
++        data != prefix + sha.substr(0, 16) + key + sha + "\n") return false;
++    return true;
++}
++
++inline bool blocked_launcher(const std::string& sha) {
++    return sha == "710b9aac16e6eaa88a93775f1b760ecde04a64bfab18d4614c76cfe77dbafc6f" ||
++           sha == "ca5ff38eec72bd141098fad871e4d7a058aaab27af6eb9192dc5e3d7599e5587" ||
++           sha == "ecafab151ef281b94cb984d3274a6fdd55d68ed01f2db20f5eb00387aa99065c" ||
++           sha == "51197fc408d73af2b37c697a8659d15b0ad241a31d8b1f1dd82cc551aa57c331";
++}
++
++inline bool stage(const char *root, const char *module, const std::string& mode,
++                  const std::string& slot, time_t now) {
++    if ((mode != "probe" && mode != "desktop") || (slot != "_a" && slot != "_b") ||
++        now < 1704067200 || now > 4102444799LL) return false;
++    const int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
++    File mod(open(module, flags | O_DIRECTORY));
++    if (mod.fd < 0 || !mod.absent("disable") || !mod.absent("remove")) return false;
++    File service(openat(mod.fd, "service.sh", flags));
++    File host(openat(mod.fd, "host.sh", flags));
++    if (!(service.valid(S_IFREG | 0755) || service.valid(S_IFREG | 0644)) ||
++        !(host.valid(S_IFREG | 0755) || host.valid(S_IFREG | 0644))) return false;
++    File dir(open(root, flags | O_DIRECTORY));
++    if (!dir.valid(S_IFDIR | 0700) || !dir.absent(".upgrade-pending")) return false;
++    File conf(openat(dir.fd, "active.conf", flags));
++    if (!conf.valid(S_IFREG | 0600)) return false;
++    char buf[160];
++    const ssize_t n = read(conf.fd, buf, sizeof(buf));
++    if (n <= 0 || n >= static_cast<ssize_t>(sizeof(buf))) return false;
++    const std::string data(buf, n);
++    std::string sha;
++    if (!active_digest(data, sha) || blocked_launcher(sha)) return false;
++
++    const std::string record = "YUDI1 " + mode + " " + std::to_string(now) + " " + slot + " " + sha + "\n";
++    // Recovery has a single GUI thread. Publish only a complete, durable record.
++    const char *tmp = ".fox-writing";
++    if (unlinkat(dir.fd, tmp, 0) < 0 && errno != ENOENT) return false;
++    File file(openat(dir.fd, tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW, 0600));
++    if (!file.valid(S_IFREG | 0600) ||
++        write(file.fd, record.data(), record.size()) != static_cast<ssize_t>(record.size()) ||
++        fsync(file.fd) != 0 || renameat(dir.fd, tmp, dir.fd, ".fox-next") != 0) {
++        unlinkat(dir.fd, tmp, 0);
++        return false;
++    }
++    if (fsync(dir.fd) == 0) return true;
++    unlinkat(dir.fd, ".fox-next", 0);
++    return false;
++}
++// This is a historical receipt, never authorization to start or restore.
++// The GUI verifies effective uid and gid 0 before reading. No raw text from
++// either file enters the page, including the session ID and launcher digest.
++struct History {
++    std::string summary, detail, code;
++};
++
++inline bool history_field(const std::string& line, const char *key, size_t& pos,
++                          std::string& value) {
++    const std::string prefix = std::string(key) + "=";
++    if (line.compare(pos, prefix.size(), prefix) != 0) return false;
++    const size_t start = pos + prefix.size(), end = line.find('\n', start);
++    if (end == std::string::npos || start == end) return false;
++    value = line.substr(start, end - start);
++    pos = end + 1;
++    return true;
++}
++
++inline bool history_session(const std::string& s) {
++    if (s.size() < 38 || s.size() > 46 || s[37] == '0' ||
++        s.find_first_not_of("0123456789", 37) != std::string::npos) return false;
++    for (size_t i = 0; i <= 36; ++i) {
++        const char c = s[i];
++        if (i == 8 || i == 13 || i == 18 || i == 23 || i == 36) {
++            if (c != '-') return false;
++        } else if (!(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f')) return false;
++    }
++    return true;
++}
++
++// Keep the reader's actual wire version queryable in stripped recovery images.
++// Clang may otherwise fold this comparison into immediate integer operands.
++#if defined(__has_attribute)
++# if __has_attribute(retain)
++__attribute__((used, retain))
++# endif
++#endif
++static constexpr char history_format[] = "YUDI_REC1";
++
++inline History history_parse(const std::string& data, const std::string& active) {
++    const History bad{"yudi_history_bad", "", ""};
++    size_t pos = 0;
++    std::string version, sha, session, step, status, reason, selected;
++    if (data.size() > 320 || !history_field(data, "format", pos, version) ||
++        version != history_format || !history_field(data, "launcher_sha256", pos, sha) ||
++        sha.size() != 64 || sha.find_first_not_of("0123456789abcdef") != std::string::npos ||
++        !history_field(data, "session", pos, session) || !history_session(session) ||
++        !history_field(data, "step", pos, step) || !history_field(data, "status", pos, status) ||
++        !history_field(data, "reason", pos, reason) || pos != data.size() ||
++        !active_digest(active, selected)) return bad;
++    if (selected != sha) return {"yudi_history_changed", "", ""};
++    if (status == "returned" && step == "return" && reason == "none")
++        return {"yudi_history_returned", "", ""};
++    if (step != "selection" && step != "prepare" && step != "native" &&
++        step != "launch" && step != "monitor" && step != "stop" &&
++        step != "gesture" && step != "cleanup") return bad;
++    if (status == "running" && reason == "none")
++        return {"yudi_history_open", "yudi_history_wait", step};
++    if (status == "presented" && step == "monitor" && reason == "none")
++        return {"yudi_history_open", "yudi_history_frame", step};
++    if (status != "failed") return bad;
++    static const struct { const char *reason, *label; } errors[] = {
++        {"graphics", "kit"}, {"preflight", "preflight"}, {"unpaired", "kit"},
++        {"disk", "disk"}, {"space", "space"}, {"battery", "battery"},
++        {"storage", "disk"}, {"ownership", "disk"}, {"tracing", "hardware"},
++        {"trace-instances", "hardware"}, {"state", "disk"}, {"logs", "disk"},
++        {"collision", "disk"}, {"native-exited", "display"}, {"native-timeout", "display"},
++        {"launcher", "launch"}, {"display-lost", "display"}, {"halt-unconfirmed", "halt"},
++        {"incomplete-session", "incomplete"}, {"interrupted", "interrupted"},
++        {"unexpected", "unexpected"}, {"cleanup", "cleanup"}
++    };
++    for (const auto& item : errors) {
++        if (reason == item.reason)
++            return {"yudi_history_failed", std::string("yudi_history_") + item.label,
++                    step + " / " + item.reason};
++    }
++    return bad;
++}
++
++inline bool history_read(const File& dir, const char *name, std::string& out) {
++    File f(openat(dir.fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
++    struct stat st {};
++    char bytes[321];
++    if (!f.valid(S_IFREG | 0600) || fstat(f.fd, &st) || st.st_gid != getegid() ||
++        st.st_size <= 0 || st.st_size > 320) return false;
++    ssize_t n = read(f.fd, bytes, sizeof(bytes));
++    if (n != st.st_size) return false;
++    out.assign(bytes, n);
++    return true;
++}
++
++inline History history(const char *root) {
++    const History bad{"yudi_history_bad", "", ""};
++    File dir(open(root, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
++    struct stat st {};
++    if (!dir.valid(S_IFDIR | 0700) || fstat(dir.fd, &st) || st.st_gid != getegid()) return bad;
++    if (dir.absent(".recovery-result")) return {"yudi_history_none", "", ""};
++    std::string active, data, after;
++    if (!dir.absent(".upgrade-pending") || !history_read(dir, "active.conf", active) ||
++        !history_read(dir, ".recovery-result", data) || !history_read(dir, "active.conf", after) ||
++        active != after || !dir.absent(".upgrade-pending")) return bad;
++    return history_parse(data, active);
++}
++
++// Never put user-provided strings or paths into shell commands. The two
++// digests live only in the GUI process between opening the page and swiping.
++struct Restore {
++    std::string current, previous;
++    bool valid() const {
++        return current.size() == 64 && previous.size() == 64 &&
++            !blocked_launcher(previous) &&
++            current.find_first_not_of("0123456789abcdef") == std::string::npos &&
++            previous.find_first_not_of("0123456789abcdef") == std::string::npos &&
++            current.compare(0, 16, previous, 0, 16) != 0;
++    }
++};
++
++inline Restore review(const char *root) {
++    const int flags = O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC;
++    File dir(open(root, flags));
++    struct stat st {};
++    std::string conf, saved, after;
++    Restore pair;
++    if (!dir.valid(S_IFDIR | 0700) || fstat(dir.fd, &st) || st.st_gid != getegid() ||
++        !dir.absent(".upgrade-pending") || !dir.absent(".fox-next") ||
++        !history_read(dir, "active.conf", conf) || !active_digest(conf, pair.current))
++        return {};
++    const std::string name = "selection-kit-" + pair.current.substr(0, 16);
++    File slot(openat(dir.fd, name.c_str(), flags));
++    if (!slot.valid(S_IFDIR | 0700) || fstat(slot.fd, &st) || st.st_gid != getegid() ||
++        !slot.absent("no-default") || !history_read(slot, "before.conf", saved) ||
++        !active_digest(saved, pair.previous) || !pair.valid() ||
++        !history_read(dir, "active.conf", after) || conf != after)
++        return {};
++    return pair;
++}
++
++inline bool run_command(const char *script, const char *op, const Restore *pair, int *code = nullptr) {
++    struct stat st {};
++    if (lstat(script, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
++        (st.st_mode & 0022) || geteuid() != 0) return false;
++    pid_t pid = fork();
++    if (pid == 0) {
++        if (pair)
++            execl("/system/bin/sh", "sh", script, op, pair->current.c_str(),
++                  pair->previous.c_str(), static_cast<char *>(nullptr));
++        else
++            execl("/system/bin/sh", "sh", script, op, static_cast<char *>(nullptr));
++        _exit(127);
++    }
++    if (pid < 0) return false;
++    if (!pair && !strcmp(op,"run") && yudi_pick::current().committed) {
++        auto &p=yudi_pick::current();
++        p.result=p.serve(pid);
++        p.clear();
++    }
++    int status = 0;
++    pid_t waited;
++    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
++    if (waited != pid || !WIFEXITED(status)) return false;
++    if (code) *code = WEXITSTATUS(status);
++    return WEXITSTATUS(status) == 0;
++}
++
++inline bool recovery_command(bool check, int *code = nullptr) {
++    return run_command("/system/bin/yudi-recovery.sh", check ? "check" : "run", nullptr, code);
++}
++
++inline bool restore_command(const Restore& pair) {
++    return pair.valid() && run_command("/system/bin/yudi-select.sh", "restore-reviewed", &pair);
++}
++
++inline bool consumer_gone(const char *module, const char *state) {
++    struct stat st {};
++    if (lstat(module, &st) == 0 || errno != ENOENT) return false;
++    File dir(open(state, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
++    if (dir.fd < 0) return errno == ENOENT;
++    if (!dir.valid(S_IFDIR | 0700)) return false;
++    File pidfile(openat(dir.fd, "native.pid", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
++    if (pidfile.fd < 0 || fstat(pidfile.fd, &st) || !S_ISREG(st.st_mode)) return false;
++    char buf[16];
++    ssize_t n = read(pidfile.fd, buf, sizeof(buf));
++    if (n <= 0 || n >= static_cast<ssize_t>(sizeof(buf))) return false;
++    if (buf[n-1] == '\n') --n;
++    if (n < 1 || n > 9 || buf[0] == '0') return false;
++    int id = 0;
++    for (ssize_t i = 0; i < n; ++i) {
++        if (buf[i] < '0' || buf[i] > '9') return false;
++        id = id * 10 + (buf[i] - '0');
++    }
++    return id > 1 && kill(id, 0) == -1 && errno == ESRCH;
++}
++
++// runPages has closed its control channels. Do not expose the file manager
++// or race a still-live foreground consumer, even if its shell was killed.
++template<typename Host> bool handoff(Host& h) {
++    if (!h.ready() || !h.command(true) || !h.ready()) return false;
++    h.release_input();
++    bool ok = false;
++    if (h.release_display()) {
++        ok = h.command(false);
++        while (!h.idle()) h.pause();
++    }
++    while (!h.resume_display()) h.pause();
++    while (!h.resume_input()) h.pause();
++    return ok;
++}
++}  // namespace yudi
+diff --git a/minuitwrp/events.cpp b/minuitwrp/events.cpp
+index e497df62f97708eee5f36df7a27a608d516e11ed..0cb95c9deee230139f3c5dae96dea53d7c9a4a32 100644
+--- a/minuitwrp/events.cpp
++++ b/minuitwrp/events.cpp
+@@ -384,7 +384,7 @@ int ev_init(void)
+             fprintf(stderr,"/dev/input/%s\n", de->d_name);
+ #endif
+             if(strncmp(de->d_name,"event",5)) continue;
+-            fd = openat(dirfd(dir), de->d_name, O_RDONLY);
++            fd = openat(dirfd(dir), de->d_name, O_RDONLY | O_CLOEXEC);
+             if(fd < 0) continue;
+ 
+ 			ev_fds[ev_count].fd = fd;
+@@ -411,6 +411,17 @@ int ev_init(void)
+     return 0;
+ }
+ 
++// Count a real touchscreen, not just the power-key event node.
++bool yudi_touch_ready() {
++    for (unsigned i = 0; i < ev_count; ++i) {
++        struct input_absinfo x {}, y {};
++        if (!evs[i].ignored && ioctl(ev_fds[i].fd, EVIOCGABS(ABS_MT_POSITION_X), &x) == 0 &&
++            ioctl(ev_fds[i].fd, EVIOCGABS(ABS_MT_POSITION_Y), &y) == 0 &&
++            x.maximum > x.minimum && y.maximum > y.minimum) return true;
++    }
++    return false;
++}
++
+ void ev_exit(void)
+ {
+ 	while (ev_count-- > 0) {
+@@ -419,6 +430,9 @@ void ev_exit(void)
+ 			evs[ev_count].vk_count = 0;
+ 		}
+ 		close(ev_fds[ev_count].fd);
++		// The next scan may reuse a blacklisted or pressed slot for touch.
++		evs[ev_count] = {};
++		ev_fds[ev_count] = {};
+ 	}
+ 	ev_count = 0;
+ }
+diff --git a/minuitwrp/graphics.cpp b/minuitwrp/graphics.cpp
+index 959b366e48d9fa2b805dd6e7fe598c7769380d69..c7122727ecffaf0b9fdcd56e058d23165e1243d0 100644
+--- a/minuitwrp/graphics.cpp
++++ b/minuitwrp/graphics.cpp
+@@ -692,6 +692,16 @@ int gr_init(void)
+     return 0;
+ }
+ 
++bool yudi_display_handoff(bool release) {
++#ifdef HAS_DRM
++    extern bool yudi_drm_handoff(bool);
++    if (gr_backend == open_drm() && gr_draw)
++        return yudi_drm_handoff(release);
++#endif
++    // No takeover on an unsupported backend. No state to restore either.
++    return !release;
++}
++
+ void gr_exit(void)
+ {
+     gr_backend->exit(gr_backend);
+diff --git a/minuitwrp/graphics_drm.cpp b/minuitwrp/graphics_drm.cpp
+index 0cc80f5cb0c00368556174c35dac0dbfe54ec6f9..2f6be20eb652f086f924b5bf5f5c222788c94498 100644
+--- a/minuitwrp/graphics_drm.cpp
++++ b/minuitwrp/graphics_drm.cpp
+@@ -620,6 +620,26 @@ static void drm_blank(minui_backend* backend __unused, bool blank) {
+ 
+ }
+ 
++// Retain OrangeFox's framebuffer allocations but release *all* active planes
++// and DRM master. Restore the existing atomic KMS state on the same file.
++bool yudi_drm_handoff(bool release) {
++    static bool yielded = false;
++    if (drm_fd < 0) return false;
++    if (release) {
++        int flags = fcntl(drm_fd, F_GETFD);
++        if (yielded || flags < 0 || fcntl(drm_fd, F_SETFD, flags | FD_CLOEXEC) < 0)
++            return false;
++        drm_blank(nullptr, true);
++        if (!current_blank_state || drmDropMaster(drm_fd) != 0) return false;
++        yielded = true;
++        return true;
++    }
++    if (yielded && drmSetMaster(drm_fd) != 0) return false;
++    yielded = false;
++    drm_blank(nullptr, false);
++    return !current_blank_state;
++}
++
+ static void drm_destroy_surface(struct drm_surface *surface) {
+     if(!surface) return;
+ 
+@@ -941,7 +961,7 @@ static GRSurface* drm_init(minui_backend* backend __unused) {
+     int ret = asprintf(&dev_name, DRM_DEV_NAME, DRM_DIR_NAME, i);
+     if (ret < 0) continue;
+ 
+-    drm_fd = open(dev_name, O_RDWR, 0);
++    drm_fd = open(dev_name, O_RDWR | O_CLOEXEC, 0);
+     free(dev_name);
+     if (drm_fd < 0) continue;
+ 
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index 2fe66948113f7fa2ab57f94a8bfd47fe17cbbd1e..03531127d288d6a22ba786474a2c8f9a4c0b85cf 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -3174,7 +3174,48 @@ void TWPartitionManager::Add_All_MTP_Storage(void) {
+ #endif
+ }
+ 
++// Called only after the independent host has passed both launch checks.
++// A suspended link is still connected. Never use dummy_udc to decide this.
++bool TWPartitionManager::Pause_MTP_For_Yudi(void) {
++#ifdef TW_HAS_MTP
++	if (mtppid <= 1 || mtp_write_fd < 0 || !DataManager::GetIntValue("tw_mtp_enabled"))
++		return false;
++	using android::base::GetProperty;
++	if (GetProperty("sys.usb.controller", "") != "a600000.dwc3" ||
++	    GetProperty("sys.usb.configfs", "") != "1" ||
++	    GetProperty("sys.usb.mode_ready", "") != "1" ||
++	    GetProperty("sys.usb.ffs.mtp.ready", "") != "1" ||
++	    GetProperty("sys.usb.config", "") != "mtp,adb" ||
++	    GetProperty("sys.usb.state", "") != "mtp,adb")
++		return false;
++	// yudi exposes usb/online. A host-mode accessory may supply no power.
++	struct stat port = {};
++	if (stat("/sys/class/typec/port0", &port) || !S_ISDIR(port.st_mode) ||
++	    lstat("/sys/class/typec/port0-partner", &port) == 0 || errno != ENOENT)
++		return false;
++	std::string link, cable, role;
++	if (!android::base::ReadFileToString("/sys/class/udc/a600000.dwc3/state", &link) ||
++	    android::base::Trim(link) != "not attached" ||
++	    !android::base::ReadFileToString("/sys/class/power_supply/usb/online", &cable) ||
++	    android::base::Trim(cable) != "0" ||
++	    !android::base::ReadFileToString("/sys/class/usb_role/a600000.ssusb-role-switch/role", &role) ||
++	    (android::base::Trim(role) != "none" && android::base::Trim(role) != "device"))
++		return false;
++	// Never act on a stale PID or on a child already exiting.
++	siginfo_t child = {};
++	if (waitid(P_PID, mtppid, &child, WEXITED | WNOHANG | WNOWAIT) != 0 || child.si_pid)
++		return false;
++	return Disable_MTP_Impl(false);
++#else
++	return false;
++#endif
++}
++
+ bool TWPartitionManager::Disable_MTP(void) {
++	return Disable_MTP_Impl(true);
++}
++
++bool TWPartitionManager::Disable_MTP_Impl(bool save_preference) {
+ 	char old_value[PROPERTY_VALUE_MAX];
+ 	property_set("sys.usb.ffs.mtp.ready", "0");
+ 	property_get("sys.usb.config", old_value, "");
+@@ -3194,17 +3235,18 @@ bool TWPartitionManager::Disable_MTP(void) {
+ 	if (mtppid) {
+ 		LOGINFO("Disabling MTP\n");
+ 		int status;
+-		kill(mtppid, SIGKILL);
++		const pid_t child = mtppid;
++		kill(child, SIGKILL);
++		while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+ 		mtppid = 0;
+-		// We don't care about the exit value, but this prevents a zombie process
+-		waitpid(mtppid, &status, 0);
+ 		close(mtp_write_fd);
+ 		mtp_write_fd = -1;
+ 	}
+ #endif
+ 	property_set("sys.usb.config", "adb");
+ #ifdef TW_HAS_MTP
+-	DataManager::SetValue("tw_mtp_enabled", 0);
++	if (save_preference)
++		DataManager::SetValue("tw_mtp_enabled", 0);
+ 	return true;
+ #endif
+ 	return false;
+diff --git a/partitions.hpp b/partitions.hpp
+index ea1f80b03d9a38598dd64a243a55ef29673e302e..2cc0066beab3f9bea6085215b363c12e32481006 100644
+--- a/partitions.hpp
++++ b/partitions.hpp
+@@ -407,6 +407,7 @@ public:
+ 	void Output_Storage_Fstab();                                              // Creates a /cache/recovery/storage.fstab file with a list of all potential storage locations for app use
+ 	bool Enable_MTP();                                                        // Enables MTP
+ 	void Add_All_MTP_Storage();                                               // Adds all storage objects for MTP
++	bool Pause_MTP_For_Yudi();
+ 	bool Disable_MTP();                                                       // Disables MTP
+ 	bool Add_MTP_Storage(string Mount_Point);                                 // Adds or removes an MTP Storage partition
+ 	bool Add_MTP_Storage(unsigned int Storage_ID);                            // Adds or removes an MTP Storage partition
+@@ -464,6 +465,7 @@ private:
+ 	void Coldboot_Scan(std::vector<string> *sysfs_entries, const string& Path, int depth); // Scans subfolders to find matches to the paths stored in sysfs_entries so we can trigger the uevent system to "re-add" devices
+ 	void Coldboot();                                                          // Starts the scan of the /sys/block folder
+ 	bool Prepare_Empty_Folder(const std::string& Folder);                     // Creates an empty folder at Folder. If the folder already exists, the folder is deleted, then created
++	bool Disable_MTP_Impl(bool save_preference);
+ 	pid_t mtppid;
+ 	bool mtp_was_enabled;
+ 	int mtp_write_fd;
+diff --git a/startupArgs.cpp b/startupArgs.cpp
+index 2bf5f2f244e9fb66f5108d095b6c4781a9ef530e..35905b20b312eb928cbd89e898b8225ad6fa9a5f 100755
+--- a/startupArgs.cpp
++++ b/startupArgs.cpp
+@@ -34,6 +34,9 @@ void startupArgs::parse(int *argc, char ***argv) {
+ }
+ 
+ bool startupArgs::processRecoveryArgs(std::vector<std::string> args, int index) {
++		// Includes commands discovered after decrypting /data.
++		if (args[index].find_first_not_of(" \t\r\n") != std::string::npos)
++			DataManager::SetValue("tw_yudi_automated", 1);
+ 		if (args[index].find(RESCUE_PARTY) != std::string::npos) {
+ 		      gui_print("\n\n");
+ 		      gui_msg(Msg(msg::kError, "rescue_party0=Android Rescue Party trigger! Possible solutions? Either:"));
+diff --git a/twrp.cpp b/twrp.cpp
+index d8221d55f3fe8528c81294da5a3a5d186bd932aa..d1c54270faff89e490de2f7dab1d5518932b0fc8 100644
+--- a/twrp.cpp
++++ b/twrp.cpp
+@@ -277,6 +277,8 @@ static void process_recovery_mode(twrpAdbBuFifo* adb_bu_fifo, bool skip_decrypti
+ 	if (cacheDir == DATA_LOGS_DIR)
+ 		cacheDir = "/data/cache";
+ 	std::string orsFile = cacheDir + "/recovery/openrecoveryscript";
++	if (skip_decryption || TWFunc::Path_Exists(SCRIPT_FILE_TMP) || TWFunc::Path_Exists(orsFile))
++		DataManager::SetValue("tw_yudi_automated", 1);
+ 	if ((DataManager::GetIntValue(TW_IS_ENCRYPTED) == 0 || skip_decryption || !PartitionManager.Storage_Is_Encrypted()) && (TWFunc::Path_Exists(SCRIPT_FILE_TMP) || TWFunc::Path_Exists(orsFile))) {
+ 		OpenRecoveryScript::Run_OpenRecoveryScript();
+ 	}
