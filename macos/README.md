@@ -1,43 +1,31 @@
-# yudi 橙狐独立启动配套
+# yudi 原生 macOS 启动配套
 
-2026-12-28 的 16 GB 测试机从橙狐进入 macOS 桌面。系统 Wi-Fi 菜单能扫描，未通过原生关联和切换。详见[实机结果](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-WIFI-CONNECTION.md)。
+当前使用 OrangeFox 16 的原生桌面入口、5.10.272 FKI 和 `kit-27517be01ebde929`。设备树中的 [versions.json](versions.json) 固定内核、集成仓库、启动镜像和启动器。当前实测范围见[原生桌面记录](integration/tools/gpu-native/launch/README.md)。锁屏和解锁后的组合负载仍待验证。
 
-本目录保存设备端的源码差异和实装摘要。常规橙狐构建不自动启用这些文件。复现完整配置需要独立运行包、对应版本的 boot、设备固件及本机系统盘。不要把单个脚本或部分菜单直接刷入设备。
+## 在本机核对
 
-## 对照版本
-
-| 内容 | 位置 |
-| --- | --- |
-| 设备树、OrangeFox、vold 基线 | [REVISIONS](REVISIONS) 和其余 [Android 工程固定版本](fox16.refs) |
-| macOS 启动、返回、恢复、Wi-Fi 选择、文件传输、显示和触控 | [19 个文件的合并补丁](patches/0008-standalone-recovery.patch) |
-| 实装启动脚本与设备中文资源 | [ramdisk](ramdisk/) |
-| 触控、ADSP 相关模块 | [原设备树](../recovery/root/)及[八项校验值](modules.sha256) |
-| 显示和手写笔、键盘 | [宿主源码](https://github.com/OneFeiFan/yudi-macos-xnu/tree/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-native)和[输入重建入口](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-menu/input-resume/rebind.py) |
-| 无线扫描、文件助手 | [扫描程序](https://github.com/OneFeiFan/yudi-macos-xnu/tree/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-menu/wifi/approve/scan)和[文件助手](https://github.com/OneFeiFan/yudi-macos-xnu/tree/c41dace20482c38afbd84af006dd19f6cf226a50/tools/boot-menu/files) |
-| 实机 FKI | [内核源码](https://github.com/OneFeiFan/gki-kernel-5.10-xiaomi-pad6max/tree/2fdb9dd02aa4ade4bdd9fb9103ab61c237888c43)，Boot `691f9d17` |
-| 实机 recovery | `47e839093de659b9e2403761fc5ac9b20f38c9493be103ea71863107d83fa98b`，见[配套摘要](versions.json)和[18 项文件摘要](ramdisk.sha256) |
-
-## 获取完整源码
-
-在本设备树分支的根目录运行下列命令。GitHub 的 ZIP 下载不含子模块。子模块固定到生成本次配套的源码版本，后续维护请在集成仓库中进行。
-
-~~~sh
-git submodule update --init -- macos/integration
-test "$(git -C macos/integration rev-parse HEAD)" = c41dace20482c38afbd84af006dd19f6cf226a50
-sha256sum -c macos/modules.sha256
-~~~
-
-## 重放差异
-
-以下仅重建源文件。请在独立的 OrangeFox fox_16.0 构建目录使用 [REVISIONS](REVISIONS) 指定的原始版本。先按[普通补丁顺序](../patches/README.md)应用 0002、0004、0005、0007 到 `bootable/recovery`，0006 到 `system/vold`。再从 OrangeFox 根目录执行以下命令。
+从设备树根目录运行。将 `GKI` 指向已检出配套提交的内核目录。新提交仅在本机可用时，将 `MAC` 指向本地 macOS 主仓。已初始化到正确版本的子模块可跳过初始化命令。
 
 ~~~sh
 set -eu
-dir="$PWD/device/xiaomi/yudi/macos"
-git -C bootable/recovery apply --check "$dir/patches/0008-standalone-recovery.patch"
-git -C bootable/recovery apply "$dir/patches/0008-standalone-recovery.patch"
+git -c protocol.allow=never -c protocol.file.allow=always \
+  -c submodule.macos/integration.url="file://$MAC" \
+  submodule update --init --checkout -- macos/integration
+sh macos/verify.sh "$GKI"
 ~~~
 
-`0008` 已合并独立模式各阶段修改。使用原有分阶段生成工具时，请从固定基线另行开始，避免重复应用。设备树的中文覆盖文件和六个 shell 脚本存放于 `ramdisk/`。菜单、显示桥、扫描器与文件助手须一起打包。可在解包后的 ramdisk 根目录执行 `sha256sum -c "$dir/ramdisk.sha256"` 核对本次记录。
+有本地实物时，可额外传入打包输出根目录和镜像路径。该检查不启动程序包，不连接平板。
 
-完整重建按[独立桌面装配](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-JOINT-HOME.md)和[无线版装配](https://github.com/OneFeiFan/yudi-macos-xnu/blob/c41dace20482c38afbd84af006dd19f6cf226a50/docs/REC-WIFI-CONNECTION.md)准备依赖。执行集成仓库的构建工具时请使用其固定的原始设备树 `ea948e19`。这里未发布系统盘、个人数据、私有固件和可刷镜像。源码重放通过，未另做一次完整编译和刷机。
+~~~sh
+sh macos/verify.sh "$GKI" --slot "$SLOT" --boot "$BOOT_IMG" --recovery "$RECOVERY_IMG"
+~~~
+
+源码检查核对固定的 Git 提交、内核与 FIT 回执、[八个设备模块](modules.sha256)和[十八项原始恢复环境摘要](ramdisk.sha256)。实物检查核对提供的镜像和运行包，含启动器、原生组件、控制器和清单之外的文件。
+
+## 启动链
+
+1. [集成仓库](integration/docs/KERNEL.md)提供配套清单与构建步骤。设备树使用相同版本的 [菜单入口](integration/tools/gpu-native/launch/menu.sh)、[桌面控制器](integration/tools/gpu-native/launch/yudi-recovery.sh)和[停止脚本](integration/tools/gpu-native/launch/yudi-stop.sh)。不再从设备树拷贝第二套运行脚本。
+2. 现有恢复镜像为 `47e83909`。切换时[激活脚本](integration/tools/gpu-native/launch/activate.sh)先检查空闲状态和原始摘要，再在本次恢复会话内临时挂载原生菜单。18 项中只有 `/system/bin/yudi-recovery.sh` 的有效摘要改变。新入口只接受 check 和 run，运行目录固定为 `/data/adb/yudi-native`。原恢复环境的启动校验、存储检查和互斥锁仍需保留。
+3. 原生菜单失配时停止，核对配套记录。不要用旧运行包、普通橙狐镜像或临时改写的摘要代替。此分支没有生成或刷入新的永久恢复镜像。
+
+[上游版本](REVISIONS)和[工程清单](fox16.refs)用于追溯实测恢复镜像。原始镜像对应的菜单差异和 ramdisk 源码保存在历史提交 `8128b3673b7e993a94ce106b0fc2599ecc3f7f77`。当前构建由原生子模块提供桌面入口，历史版本仅作来源对照。
